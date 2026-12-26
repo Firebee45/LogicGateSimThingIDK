@@ -46,7 +46,7 @@
 
   // 4-bit: top pin is 8, bottom pin is 1.
   defineGate("HEX DISPLAY", {
-    width: 96, height: 128,
+    width: 96, height: 128, upright: true,
     inputs: { b8: [1, 4], b4: [1, 12], b2: [1, 20], b1: [1, 28] },
     outputs: {},
     draw: (ctx, v) => {
@@ -59,7 +59,7 @@
   // 7-link: one pin per segment.
   const names = Object.keys(SEGMENTS);
   defineGate("7-SEG DISPLAY", {
-    width: 96, height: 128, pinRadius: 8,
+    width: 96, height: 128, pinRadius: 8, upright: true,
     inputs: Object.fromEntries(names.map((name, i) => [name, [1, 4 + i * 4]])),
     outputs: {},
     draw: (ctx, v) => drawDisplay(

@@ -147,9 +147,10 @@ function barEnds(part) {
   return [{ x: part.x - dx, y: part.y - dy }, { x: part.x + dx, y: part.y + dy }];
 }
 
+// The editor and simulator. Load this after gates.js.
 window.addEventListener("load", () => {
   const canvas = document.getElementById("game");
-  const ctx = canvas.getContext("2d");
+  let ctx = canvas.getContext("2d"); // swapped while painting the drag layer
   const menu = document.getElementById("gate-list");
   const status = document.getElementById("status");
   const placed = [];
@@ -174,8 +175,76 @@ window.addEventListener("load", () => {
   let history = [];
   let dragHistorySnapshot = null;
   let dragStarts = new Map();
+  let dragParts = [];   // the parts being dragged, looked up once
+  let dragScene = null; // cached picture of everything that is not moving
+  let dragWires = []; // hand-moved wires travelling with the dragged parts
   let draggedWire = null;
-  let dragWireOverrides = new Map();
+  let selectedWires = [];
+  let wirePress = null; // wire clicked but not yet dragged
+  let dragMoved = false;
+  const DRAG_STEP = UNIT / 2;
+
+  // Boxes and text labels live in `placed` so select, move, copy and undo work
+  // on them, but they never collide, block wires or carry signals.
+  const NOTE_FONT = "14px monospace";
+  let tool = null; // { type: "box" | "text", first: [x, y] | null }
+
+  function isNote(part) {
+    return part.kind === "box" || part.kind === "text";
+  }
+
+  function startTool(type) {
+    if (playMode) return;
+    tool = { type, first: null };
+    canvas.style.cursor = "crosshair";
+    status.textContent = type === "box" ? "Box: click the first corner (Esc cancels)" : "Text: click where it goes (Esc cancels)";
+    render();
+  }
+
+  function endTool() {
+    tool = null;
+    canvas.style.cursor = "default";
+  }
+
+  function addNote(note) {
+    pushHistory();
+    placed.push(note);
+    selectedPart = note; selectedParts = [note]; selectedWires = [];
+    status.textContent = note.kind === "box" ? "Box added" : "Text added";
+  }
+
+  function toolClick(x, y) {
+    if (tool.type === "text") {
+      endTool();
+      askText("", text => addNote({ id: crypto.randomUUID(), kind: "text", text, x: Math.round(x), y: Math.round(y) }));
+      return;
+    }
+    const corner = [Math.round(x / 8) * 8, Math.round(y / 8) * 8];
+    if (!tool.first) {
+      tool.first = corner;
+      status.textContent = "Box: click the opposite corner";
+      return;
+    }
+    const [ax, ay] = tool.first, [bx, by] = corner;
+    if (ax === bx || ay === by) return;
+    endTool();
+    addNote({ id: crypto.randomUUID(), kind: "box", x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(bx - ax), h: Math.abs(by - ay) });
+  }
+
+  function drawBox(x, y, w, h) {
+    ctx.save();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.shadowBlur = 0;
+    ctx.strokeRect(x, y, w, h);
+    ctx.restore();
+  }
+
+  function drawText(part) {
+    ctx.save();
+    ctx.fillStyle = "#fff"; ctx.shadowBlur = 0;
+    ctx.font = NOTE_FONT; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+    ctx.fillText(part.text, part.x, part.y);
+    ctx.restore();
+  }
 
   function screenToWorld(sx, sy) {
     return [(sx - camera.x) / camera.zoom, (sy - camera.y) / camera.zoom];
@@ -219,6 +288,7 @@ window.addEventListener("load", () => {
   }
 
   function clonePart(part, offsetX = 0, offsetY = 0) {
+    if (isNote(part)) return { ...part, id: crypto.randomUUID(), x: part.x + offsetX, y: part.y + offsetY };
     if (part.kind === "gate") {
       return {
         id: crypto.randomUUID(), kind: "gate", name: part.name, def: part.def,
@@ -254,12 +324,12 @@ window.addEventListener("load", () => {
         state: { ...part.state }, values: { ...part.values },
         invert: !!part.invert, key: part.key, on: !!part.on, hz: part.hz,
         rotation: part.rotation || 0, lastToggle: part.lastToggle,
-        x: part.x, y: part.y
+        x: part.x, y: part.y, w: part.w, h: part.h, text: part.text
       })),
       wires: wires.map(wire => ({
         fromId: wire.from.part.id, fromPin: wire.from.pin,
         toId: wire.to.part.id, toPin: wire.to.pin,
-        overrides: (wire.overrides || []).map(o => ({ ...o }))
+        path: wire.path
       }))
     };
   }
@@ -271,6 +341,7 @@ window.addEventListener("load", () => {
     placed.splice(0, placed.length);
     wires.splice(0, wires.length);
     for (const part of snapshot.parts) {
+      if (isNote(part)) placed.push({ id: part.id, kind: part.kind, x: part.x, y: part.y, w: part.w, h: part.h, text: part.text });
       if (part.kind === "gate") placed.push({
         id: part.id, kind: "gate", name: part.name, def: part.def,
         state: { ...part.state }, values: { ...part.values },
@@ -301,7 +372,7 @@ window.addEventListener("load", () => {
       if (!fromPart || !toPart) continue;
       const from = { part: fromPart, pin: ref.fromPin, ...getPinPoint(fromPart, ref.fromPin, "output") };
       const to = { part: toPart, pin: ref.toPin, ...getPinPoint(toPart, ref.toPin, "input") };
-      wires.push({ from, to, overrides: ref.overrides ? ref.overrides.map(o => ({ ...o })) : [] });
+      wires.push({ from, to, path: ref.path });
     }
   }
 
@@ -317,6 +388,14 @@ window.addEventListener("load", () => {
   }
 
   function bounds(part) {
+    if (part.kind === "box") return { x: part.x, y: part.y, w: part.w, h: part.h };
+    if (part.kind === "text") {
+      ctx.save();
+      ctx.font = NOTE_FONT;
+      const w = ctx.measureText(part.text).width;
+      ctx.restore();
+      return { x: part.x, y: part.y - 10, w, h: 20 };
+    }
     if (part.kind === "gate") {
       let w = part.def.width || SIZE, h = part.def.height || SIZE;
       const [cx, cy] = gateCentre(part);
@@ -332,12 +411,18 @@ window.addEventListener("load", () => {
   }
 
   function contains(part, x, y) {
+    if (isNote(part)) {
+      const b = bounds(part);
+      const near = x >= b.x - 5 && x <= b.x + b.w + 5 && y >= b.y - 5 && y <= b.y + b.h + 5;
+      if (part.kind === "text") return near;
+      // A box is only grabbed by its line, so parts inside stay clickable.
+      return near && !(x > b.x + 5 && x < b.x + b.w - 5 && y > b.y + 5 && y < b.y + b.h - 5);
+    }
     if (part.kind === "longlight") {
       const [a, b] = barEnds(part);
       return pointToSegmentDistance({ x, y }, a, b) <= 10;
     }
-    const b = bounds(part);
-    return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+    return solidAt(part, x, y, 3);
   }
 
   function rectIntersectsBounds(rect, b) {
@@ -348,12 +433,14 @@ window.addEventListener("load", () => {
     return rx < b.x + b.w && rx + rw > b.x && ry < b.y + b.h && ry + rh > b.y;
   }
 
-  function deleteParts(targets) {
-    if (!targets.length) return;
+  function deleteParts(targets, extraWires = []) {
+    if (!targets.length && !extraWires.length) return;
     pushHistory();
     const removeIds = new Set(targets.map(p => p.id));
+    const removeWires = new Set(extraWires);
+    const before = wires.length;
     for (let i = wires.length - 1; i >= 0; i--) {
-      if (removeIds.has(wires[i].from.part.id) || removeIds.has(wires[i].to.part.id)) {
+      if (removeWires.has(wires[i]) || removeIds.has(wires[i].from.part.id) || removeIds.has(wires[i].to.part.id)) {
         wires.splice(i, 1);
       }
     }
@@ -368,30 +455,196 @@ window.addEventListener("load", () => {
     selectedPart = null;
     selectedParts = [];
     pendingOutput = null;
-    status.textContent = targets.length === 1 ? "Part deleted" : `Deleted ${targets.length} parts`;
+    selectedWires = [];
+    const gone = before - wires.length;
+    status.textContent = `Deleted ${targets.length} part${targets.length === 1 ? "" : "s"} and ${gone} wire${gone === 1 ? "" : "s"}`;
     render();
   }
 
+  // Collision uses each part's drawn silhouette, not its bounding box.
+  const MASK_PAD = 8;
+  const maskCache = new WeakMap(); // gate def -> Map(rotation/invert -> mask)
+  const simpleMasks = new Map();
+
+  function buildMask(part) {
+    const b = bounds(part);
+    const left = Math.round(b.x) - MASK_PAD, top = Math.round(b.y) - MASK_PAD;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(b.w) + MASK_PAD * 2;
+    canvas.height = Math.ceil(b.h) + MASK_PAD * 2;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+    g.translate(-left, -top);
+    g.fillStyle = "#f00";
+    if (part.kind === "gate") {
+      drawGate(g, { def: part.def, values: {}, rotation: part.rotation, invert: part.invert }, part.x, part.y, SIZE);
+    } else if (part.kind === "longlight") {
+      g.translate(part.x, part.y);
+      g.rotate(((part.rotation || 0) * Math.PI) / 4);
+      g.beginPath();
+      for (const [x, y] of [[-BAR_HALF, 0], [-BAR_HALF + 6, -6], [BAR_HALF - 6, -6], [BAR_HALF, 0], [BAR_HALF - 6, 6], [-BAR_HALF + 6, 6]]) g.lineTo(x, y);
+      g.fill();
+    } else {
+      g.beginPath(); g.arc(part.x, part.y, 23, 0, Math.PI * 2); g.fill();
+    }
+    const data = g.getImageData(0, 0, canvas.width, canvas.height).data;
+    const solid = new Uint8Array(canvas.width * canvas.height);
+    // Recolour to translucent red so the same canvas can highlight collisions.
+    const tint = g.createImageData(canvas.width, canvas.height);
+    for (let i = 0; i < solid.length; i++) {
+      if (data[i * 4 + 3] > 128) {
+        solid[i] = 1;
+        tint.data.set([255, 40, 40, 150], i * 4);
+      }
+    }
+    g.putImageData(tint, 0, 0);
+    return { canvas, solid, w: canvas.width, h: canvas.height, dx: left - part.x, dy: top - part.y };
+  }
+
+  function maskFor(part) {
+    let cache = simpleMasks;
+    if (part.kind === "gate") {
+      if (!maskCache.has(part.def)) maskCache.set(part.def, new Map());
+      cache = maskCache.get(part.def);
+    }
+    const key = `${part.kind}:${part.rotation || 0}:${!!part.invert}`;
+    if (!cache.has(key)) cache.set(key, buildMask(part));
+    return cache.get(key);
+  }
+
+  function solidAt(part, x, y, reach) {
+    const m = maskFor(part);
+    const mx = Math.round(x - part.x - m.dx), my = Math.round(y - part.y - m.dy);
+    for (let j = Math.max(0, my - reach); j <= Math.min(m.h - 1, my + reach); j++) {
+      for (let i = Math.max(0, mx - reach); i <= Math.min(m.w - 1, mx + reach); i++) {
+        if (m.solid[j * m.w + i]) return true;
+      }
+    }
+    return false;
+  }
+
+  const overlapCache = new WeakMap(); // mask -> mask -> offset -> bool
+
   function overlap(a, b) {
+    if (isNote(a) || isNote(b)) return false;
     // Long lights may touch and cross so they can form digits and shapes.
     if (a.kind === "longlight" && b.kind === "longlight") {
       return a.x === b.x && a.y === b.y && (a.rotation || 0) % 4 === (b.rotation || 0) % 4;
     }
     const p = bounds(a), q = bounds(b);
-    const margin = UNIT / 4;
-    return p.x < q.x + q.w + margin &&
-      p.x + p.w + margin > q.x &&
-      p.y < q.y + q.h + margin &&
-      p.y + p.h + margin > q.y;
+    if (p.x > q.x + q.w + MASK_PAD * 2 || q.x > p.x + p.w + MASK_PAD * 2 ||
+        p.y > q.y + q.h + MASK_PAD * 2 || q.y > p.y + p.h + MASK_PAD * 2) return false;
+    const m = maskFor(a), n = maskFor(b);
+    const ax = Math.round(a.x + m.dx), ay = Math.round(a.y + m.dy);
+    const bx = Math.round(b.x + n.dx), by = Math.round(b.y + n.dy);
+    if (!overlapCache.has(m)) overlapCache.set(m, new WeakMap());
+    if (!overlapCache.get(m).has(n)) overlapCache.get(m).set(n, new Map());
+    const known = overlapCache.get(m).get(n);
+    const offset = `${bx - ax},${by - ay}`;
+    if (!known.has(offset)) known.set(offset, masksTouch(m, n, bx - ax, by - ay));
+    return known.get(offset);
   }
 
-  function isBlockedCell(x, y, ignoreId) {
-    for (const part of placed) {
-      if (part.id === ignoreId || part.kind === "longlight") continue;
-      const b = bounds(part);
-      if (x >= b.x - 4 && x <= b.x + b.w + 4 && y >= b.y - 4 && y <= b.y + b.h + 4) return true;
+  function masksTouch(m, n, dx, dy) {
+    for (let y = Math.max(0, dy); y < Math.min(m.h, dy + n.h); y++) {
+      for (let x = Math.max(0, dx); x < Math.min(m.w, dx + n.w); x++) {
+        if (m.solid[y * m.w + x] && n.solid[(y - dy) * n.w + x - dx]) return true;
+      }
     }
     return false;
+  }
+
+  let collisionKey = "", collisions = new Set();
+
+  function collidingParts() {
+    const key = placed.map(p => `${p.id},${p.x},${p.y},${p.rotation || 0},${p.def?.bits || 0},${!!p.invert}`).join(";");
+    if (key === collisionKey) return collisions;
+    collisionKey = key;
+    collisions = new Set();
+    const grid = buildGrid(placed.filter(part => !isNote(part)));
+    for (const list of grid.values()) {
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          if (overlap(list[i], list[j])) collisions.add(list[i]).add(list[j]);
+        }
+      }
+    }
+    return collisions;
+  }
+
+  // ---- group rotate (R): turn the whole selection 90 degrees as one piece ----
+  // Remembers the pivot so that four turns land exactly where they started.
+  let lastTurn = null;
+
+  const layoutKey = parts => JSON.stringify(parts.map(p => [p.id, p.x, p.y, p.rotation || 0]));
+
+  function groupPivot(parts) {
+    if (lastTurn?.key === layoutKey(parts)) return lastTurn.pivot;
+    const boxes = parts.map(bounds);
+    const middle = (low, high) => Math.round((low + high) / 2 / DRAG_STEP) * DRAG_STEP;
+    return {
+      x: middle(Math.min(...boxes.map(b => b.x)), Math.max(...boxes.map(b => b.x + b.w))),
+      y: middle(Math.min(...boxes.map(b => b.y)), Math.max(...boxes.map(b => b.y + b.h)))
+    };
+  }
+
+  function rotateGroup(targets) {
+    const parts = targets.filter(part => placed.includes(part));
+    if (!parts.length) return;
+    const pivot = groupPivot(parts);
+    const turn = p => ({ x: pivot.x - (p.y - pivot.y), y: pivot.y + (p.x - pivot.x) });
+    pushHistory();
+    const drawn = new Map(wires.filter(w => w.path).map(w => [w, currentPath(w)]));
+
+    for (const part of parts) {
+      if (part.kind === "box") {
+        const c = turn({ x: part.x + part.w / 2, y: part.y + part.h / 2 });
+        [part.w, part.h] = [part.h, part.w];
+        part.x = c.x - part.w / 2;
+        part.y = c.y - part.h / 2;
+      } else if (part.kind === "text") {
+        // Moves round the pivot but stays readable.
+        const half = bounds(part).w / 2;
+        const c = turn({ x: part.x + half, y: part.y });
+        part.x = c.x - half;
+        part.y = c.y;
+      } else if (part.kind === "gate") {
+        const [cx, cy] = gateCentre(part);
+        const c = turn({ x: cx, y: cy });
+        part.x = c.x - (part.def.width || SIZE) / 2;
+        part.y = c.y - (part.def.height || SIZE) / 2;
+        // Displays move with the group but stay upright.
+        if (!part.def.upright) part.rotation = ((part.rotation || 0) + 1) % 4;
+      } else {
+        Object.assign(part, turn(part));
+        // Long lights count in 45 degree steps, so a quarter turn is two.
+        const long = part.kind === "longlight";
+        part.rotation = ((part.rotation || 0) + (long ? 2 : 1)) % (long ? 8 : 4);
+      }
+    }
+
+    // Hand-moved wires turn with the group. If a pin did not turn with it
+    // (a display, or a part outside the selection) the wire is re-routed.
+    const ids = new Set(parts.map(p => p.id));
+    const same = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < 0.5;
+    for (const wire of wires) {
+      const from = ids.has(wire.from.part.id), to = ids.has(wire.to.part.id);
+      if (!wire.path || (!from && !to)) continue;
+      const old = drawn.get(wire);
+      const path = { points: old.points.map(turn), start: turn(old.start), end: turn(old.end) };
+      const fits = from && to &&
+        same(path.start, getPinPoint(wire.from.part, wire.from.pin, "output")) &&
+        same(path.end, getPinPoint(wire.to.part, wire.to.pin, "input"));
+      wire.path = fits ? path : null;
+    }
+
+    lastTurn = { key: layoutKey(parts), pivot };
+    pendingOutput = null;
+    hoverPart = null;
+    const hit = collidingParts();
+    render();
+    status.textContent = parts.some(p => hit.has(p))
+      ? "Rotated - red parts now overlap, move them or press R again"
+      : `Rotated ${parts.length} part${parts.length === 1 ? "" : "s"}`;
   }
 
   function getPinPoint(part, pin, kind) {
@@ -446,88 +699,427 @@ window.addEventListener("load", () => {
     return null;
   }
 
-  function route(start, end) {
-    const segmentClear = (a, b) => {
-      const minX = Math.min(a.x, b.x) - 4, maxX = Math.max(a.x, b.x) + 4;
-      const minY = Math.min(a.y, b.y) - 4, maxY = Math.max(a.y, b.y) + 4;
-      for (const part of placed) {
-        if (part.kind === "longlight") continue;
-        const bnd = bounds(part);
-        if (
-          minX < bnd.x + bnd.w && maxX > bnd.x &&
-          minY < bnd.y + bnd.h && maxY > bnd.y &&
-          !((a.x === start.x && a.y === start.y) || (b.x === end.x && b.y === end.y))
-        ) return false;
+  // ---- wire routing ----
+  // Auto wires are routed one after another on a 16px grid, paying extra to run
+  // along an earlier wire or through a part. Hand-moved wires keep wire.path.
+  const CELL = 16;
+  const DIRS = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  const COST = { turn: 2, stacked: 25, cross: 2, part: 60 };
+  const routeCache = new Map(); // wire -> { points, key, path, rough, box }
+  let partState = new Map();    // part -> { key, box } at the last refresh
+  let routeVersion = 0;
+  let partGrid = null;          // spatial hash of parts, only built when routing
+  let blockedCache = new Map();
+  let loose = []; // moving parts a route must still avoid
+  const BUCKET = 128;
+
+  // Calls fn with every bucket key that a rectangle touches.
+  function eachBucket(r, pad, fn) {
+    for (let i = Math.floor((r.x - pad) / BUCKET); i <= Math.floor((r.x + r.w + pad) / BUCKET); i++) {
+      for (let j = Math.floor((r.y - pad) / BUCKET); j <= Math.floor((r.y + r.h + pad) / BUCKET); j++) fn(`${i},${j}`);
+    }
+  }
+
+  function buildGrid(parts) {
+    const grid = new Map();
+    for (const part of parts) {
+      eachBucket(bounds(part), 8, key => {
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(part);
+      });
+    }
+    return grid;
+  }
+
+  // Is this grid point inside a part's silhouette?
+  function blockedAt(px, py) {
+    const key = `${px},${py}`;
+    let hit = blockedCache.get(key);
+    if (hit === undefined) {
+      const near = partGrid.get(`${Math.floor(px / BUCKET)},${Math.floor(py / BUCKET)}`);
+      hit = !!near && near.some(part => {
+        const r = bounds(part);
+        return px >= r.x - 8 && px <= r.x + r.w + 8 && py >= r.y - 8 && py <= r.y + r.h + 8 && solidAt(part, px, py, 5);
+      });
+      blockedCache.set(key, hit);
+    }
+    return hit;
+  }
+
+  // Direction a wire leaves a pin, as an index into DIRS (null = any).
+  function pinDir(part, pin, kind) {
+    if (part.kind === "longlight") return null;
+    const base = part.def?.pinDirs?.[pin] ?? (kind === "output" ? 0 : 2);
+    return (base + (part.rotation || 0)) % 4;
+  }
+
+  function stubPoint(pin, dir) {
+    const out = { x: Math.round(pin.x / CELL), y: Math.round(pin.y / CELL) };
+    if (dir === null) return out;
+    const [dx, dy] = DIRS[dir];
+    if (dx) out.x = dx > 0 ? Math.ceil((pin.x + 8) / CELL) : Math.floor((pin.x - 8) / CELL);
+    if (dy) out.y = dy > 0 ? Math.ceil((pin.y + 8) / CELL) : Math.floor((pin.y - 8) / CELL);
+    return out;
+  }
+
+  // Drops repeated points and points in the middle of a straight run.
+  function simplify(points) {
+    const out = [];
+    for (const p of points) {
+      const last = out.at(-1);
+      if (last && last.x === p.x && last.y === p.y) continue;
+      const before = out.at(-2);
+      if (before && ((before.x === last.x && last.x === p.x) || (before.y === last.y && last.y === p.y))) out.pop();
+      out.push({ x: p.x, y: p.y });
+    }
+    return out;
+  }
+
+  // Calls fn with the grid key and orientation of every unit edge of a polyline.
+  function eachEdge(points, fn) {
+    for (let i = 0; i < points.length - 1; i++) {
+      const ax = Math.round(points[i].x / CELL), ay = Math.round(points[i].y / CELL);
+      const bx = Math.round(points[i + 1].x / CELL), by = Math.round(points[i + 1].y / CELL);
+      for (let x = Math.min(ax, bx); x < Math.max(ax, bx); x++) fn(`h${x},${ay}`, `h`, x, ay);
+      for (let y = Math.min(ay, by); y < Math.max(ay, by); y++) fn(`v${ax},${y}`, `v`, ax, y);
+    }
+  }
+
+  function occupy(used, points, net) {
+    eachEdge(points, (key, axis, x, y) => {
+      const nodes = [key, `${axis}n${x},${y}`, `${axis}n${x + (axis === "h")},${y + (axis === "v")}`];
+      for (const k of nodes) {
+        if (!used.has(k)) used.set(k, new Set());
+        used.get(k).add(net);
       }
-      return true;
+    });
+  }
+
+  // Wires from the same output carry the same signal, so sharing is free.
+  function usedByOther(used, key, net) {
+    const nets = used.get(key);
+    return !!nets && (nets.size > 1 || !nets.has(net));
+  }
+
+  function heapPush(heap, item) {
+    let i = heap.push(item) - 1;
+    while (i > 0) {
+      const up = (i - 1) >> 1;
+      if (heap[up].f <= item.f) break;
+      heap[i] = heap[up]; i = up;
+    }
+    heap[i] = item;
+  }
+
+  function heapPop(heap) {
+    const top = heap[0], item = heap.pop();
+    if (!heap.length) return top;
+    let i = 0;
+    for (;;) {
+      let child = i * 2 + 1;
+      if (child >= heap.length) break;
+      if (child + 1 < heap.length && heap[child + 1].f < heap[child].f) child++;
+      if (heap[child].f >= item.f) break;
+      heap[i] = heap[child]; i = child;
+    }
+    heap[i] = item;
+    return top;
+  }
+
+  // Grid cells already covered by routes from one output. A new wire can leave
+  // from any of them, so only the part after it splits off is searched.
+  function addToTrunk(trunk, points) {
+    // The last segment is skipped so wires do not branch right at another pin.
+    for (let i = 0; i < points.length - 2; i++) {
+      const p = points[i], q = points[i + 1];
+      const flat = p.y === q.y;
+      if (!flat && p.x !== q.x) continue;
+      const fixed = flat ? p.y : p.x;
+      if (fixed % CELL) continue;
+      const from = flat ? p.x : p.y, to = flat ? q.x : q.y;
+      const sign = Math.sign(to - from);
+      if (!sign) continue;
+      const d = flat ? (sign > 0 ? 0 : 2) : (sign > 0 ? 1 : 3);
+      for (let v = (sign > 0 ? Math.ceil : Math.floor)(from / CELL) * CELL; (to - v) * sign >= 0; v += sign * CELL) {
+        const x = flat ? v : fixed, y = flat ? fixed : v;
+        const key = `${x},${y}`;
+        if (!trunk.has(key)) trunk.set(key, { x: x / CELL, y: y / CELL, d, points, index: i });
+      }
+    }
+  }
+
+  function findRoute(start, end, startDir, endDir, used, net, rough, trunk) {
+    const a = stubPoint(start, startDir), b = stubPoint(end, endDir);
+    const x0 = Math.min(a.x, b.x) - 10, y0 = Math.min(a.y, b.y) - 10;
+    const cols = Math.abs(a.x - b.x) + 21, rows = Math.abs(a.y - b.y) + 21;
+    const finish = (cells, seed) => {
+      if (seed) {
+        // Reuse the shared wire up to the split, then add the new branch.
+        const last = cells.at(-1) || { x: seed.x, y: seed.y };
+        const x = last.x * CELL, y = last.y * CELL;
+        const tail = endDir !== null && endDir % 2 ? { x: end.x, y } : { x, y: end.y };
+        const branch = cells.map(c => ({ x: c.x * CELL, y: c.y * CELL }));
+        return simplify([...seed.points.slice(0, seed.index + 1), { x: seed.x * CELL, y: seed.y * CELL }, ...branch, tail, end]);
+      }
+      const points = cells.map(c => ({ x: c.x * CELL, y: c.y * CELL }));
+      const first = points[0], last = points.at(-1);
+      // Short jogs join off-grid pins to the grid.
+      const head = startDir !== null && startDir % 2 ? { x: start.x, y: first.y } : { x: first.x, y: start.y };
+      const tail = endDir !== null && endDir % 2 ? { x: end.x, y: last.y } : { x: last.x, y: end.y };
+      return simplify([start, head, ...points, tail, end]);
+    };
+    // A plain elbow is used while dragging; the real route follows on release.
+    if (rough || cols * rows > 200000) return finish([a, { x: a.x, y: b.y }, b]);
+
+    const blocked = (x, y) => {
+      const px = (x0 + x) * CELL, py = (y0 + y) * CELL;
+      return blockedAt(px, py) || loose.some(part => solidAt(part, px, py, 5));
     };
 
-    if (Math.abs(start.y - end.y) < 3) {
-      const direct = [start, end];
-      if (segmentClear(direct[0], direct[1])) return direct;
+    const gx = b.x - x0, gy = b.y - y0;
+    // Arriving direction is the opposite of the way the wire leaves the end pin.
+    const arrive = endDir === null ? null : (endDir + 2) % 4;
+    const best = new Map();
+    const heap = [];
+    for (let d = 0; d < 4; d++) {
+      if (startDir !== null && d !== startDir) continue;
+      const node = { x: a.x - x0, y: a.y - y0, d, g: 0, f: 0, prev: null };
+      best.set((node.y * cols + node.x) * 4 + d, 0);
+      heapPush(heap, node);
     }
+    for (const seed of trunk?.values() || []) {
+      const x = seed.x - x0, y = seed.y - y0;
+      if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+      const key = (y * cols + x) * 4 + seed.d;
+      if (best.has(key)) continue;
+      best.set(key, 0);
+      heapPush(heap, { x, y, d: seed.d, g: 0, f: Math.abs(gx - x) + Math.abs(gy - y), prev: null, seed });
+    }
+    while (heap.length) {
+      const node = heapPop(heap);
+      if (node.done) {
+        const cells = [];
+        let root = node.prev;
+        for (let n = node.prev; n; n = n.prev) {
+          cells.push({ x: n.x + x0, y: n.y + y0 });
+          root = n;
+        }
+        cells.reverse();
+        if (root.seed) cells.shift(); // the seed cell is added by finish
+        return finish(cells, root.seed);
+      }
+      if (node.g > best.get((node.y * cols + node.x) * 4 + node.d)) continue;
+      if (node.x === gx && node.y === gy && (arrive === null || node.d !== endDir)) {
+        const turn = arrive === null || node.d === arrive ? 0 : COST.turn;
+        heapPush(heap, { done: true, prev: node, f: node.g + turn });
+      }
+      for (let d = 0; d < 4; d++) {
+        if (d === (node.d + 2) % 4) continue;
+        const x = node.x + DIRS[d][0], y = node.y + DIRS[d][1];
+        if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+        const wx = x + x0, wy = y + y0;
+        const axis = d % 2 ? "v" : "h", other = d % 2 ? "h" : "v";
+        const edge = `${axis}${wx - (d === 2 ? 0 : d === 0 ? 1 : 0)},${wy - (d === 1 ? 1 : 0)}`;
+        let g = node.g + 1 + (d === node.d ? 0 : COST.turn);
+        if (usedByOther(used, edge, net)) g += COST.stacked;
+        if (usedByOther(used, `${other}n${wx},${wy}`, net)) g += COST.cross;
+        if (!(x === gx && y === gy) && blocked(x, y)) g += COST.part;
+        const key = (y * cols + x) * 4 + d;
+        if (best.has(key) && best.get(key) <= g) continue;
+        best.set(key, g);
+        heapPush(heap, { x, y, d, g, f: g + Math.abs(gx - x) + Math.abs(gy - y), prev: node });
+      }
+    }
+    return finish([a, { x: b.x, y: a.y }, b]);
+  }
 
-    const startOut = { x: start.x + (end.x >= start.x ? UNIT : -UNIT), y: start.y };
-    const endIn = { x: end.x + (start.x < end.x ? -UNIT : UNIT), y: end.y };
-    if (Math.abs(startOut.x - endIn.x) >= 0) {
-      const routePoints = [
-        start,
-        { x: startOut.x, y: startOut.y },
-        { x: startOut.x, y: endIn.y },
-        { x: endIn.x, y: endIn.y },
-        end
-      ];
-      if (routePoints.slice(0, -1).every((point, i) => segmentClear(point, routePoints[i + 1]))) {
-        return routePoints;
-      }
+  // Fits a hand-moved path to where the pins are now; null means re-route.
+  function manualRoute(path, start, end) {
+    const points = path.points.map(p => ({ ...p }));
+    const sx = start.x - path.start.x, sy = start.y - path.start.y;
+    const ex = end.x - path.end.x, ey = end.y - path.end.y;
+    if (Math.abs(sx - ex) < 0.01 && Math.abs(sy - ey) < 0.01) {
+      for (const p of points) { p.x += sx; p.y += sy; }
+    } else {
+      if (points.length < 2) return null;
+      if (Math.abs(path.points[0].y - path.start.y) < 0.01) points[0].y = start.y;
+      else points[0].x = start.x;
+      if (Math.abs(path.points.at(-1).y - path.end.y) < 0.01) points.at(-1).y = end.y;
+      else points.at(-1).x = end.x;
     }
+    return [start, ...points, end];
+  }
 
-    const sx = Math.max(0, Math.round(start.x / UNIT)), sy = Math.max(0, Math.round(start.y / UNIT));
-    const ex = Math.max(0, Math.round(end.x / UNIT)), ey = Math.max(0, Math.round(end.y / UNIT));
-    const cols = Math.max(1, Math.ceil(canvas.width / UNIT)), rows = Math.max(1, Math.ceil(canvas.height / UNIT));
-    const open = [{ x: sx, y: sy, g: 0, f: 0, p: null }];
-    const seen = new Set([`${sx},${sy}`]);
-    while (open.length) {
-      open.sort((a, b) => a.f - b.f);
-      const cur = open.shift();
-      if (cur.x === ex && cur.y === ey) {
-        const path = [];
-        let n = cur;
-        while (n) { path.push({ x: n.x * UNIT, y: n.y * UNIT }); n = n.p; }
-        path.reverse();
-        path[0] = { x: start.x, y: start.y };
-        path[path.length - 1] = { x: end.x, y: end.y };
-        return path;
-      }
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const x = cur.x + dx, y = cur.y + dy, key = `${x},${y}`;
-        if (x < 0 || y < 0 || x >= cols || y >= rows || seen.has(key)) continue;
-        if (isBlockedCell(x * UNIT, y * UNIT, null) && !(x === ex && y === ey)) continue;
-        seen.add(key);
-        const g = cur.g + 1;
-        const h = Math.abs(ex - x) + Math.abs(ey - y);
-        open.push({ x, y, g, f: g + h, p: cur });
+  function boxOf(points) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of points) {
+      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+    }
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  const touches = (a, b) => a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h;
+
+  // True if any segment of a route runs through the rectangle.
+  const crosses = (points, r) => points.some((p, i) => i && touches(boxOf([points[i - 1], p]), r));
+
+  function refreshRoutes() {
+    const rough = !!held && dragMoved;
+
+    // Where parts have appeared or moved to since last time.
+    const nextState = new Map();
+    const changed = [];
+    let removed = false;
+    for (const part of placed) {
+      if (part.kind === "longlight" || isNote(part)) continue;
+      const key = `${part.x},${part.y},${part.rotation || 0},${part.def?.bits || 0}`;
+      const before = partState.get(part);
+      if (before?.key === key) nextState.set(part, before);
+      else {
+        const box = bounds(part);
+        nextState.set(part, { key, box });
+        changed.push(box);
       }
     }
-    return [start, { x: start.x, y: end.y }, end];
+    for (const part of partState.keys()) if (!nextState.has(part)) removed = true;
+    partState = nextState;
+    if (changed.length || removed) { partGrid = null; blockedCache = new Map(); }
+
+    const live = new Set(wires);
+    for (const wire of routeCache.keys()) if (!live.has(wire)) { routeCache.delete(wire); routeVersion++; }
+
+    const dirty = [];
+    for (const wire of wires) {
+      const start = getPinPoint(wire.from.part, wire.from.pin, "output");
+      const end = getPinPoint(wire.to.part, wire.to.pin, "input");
+      const startDir = pinDir(wire.from.part, wire.from.pin, "output");
+      const endDir = pinDir(wire.to.part, wire.to.pin, "input");
+      const key = `${start.x},${start.y},${end.x},${end.y},${startDir},${endDir}`;
+      const old = routeCache.get(wire);
+      if (old && old.key === key && old.path === wire.path && (rough || !old.rough) &&
+          // While dragging, untouched wires stay put until the parts are dropped.
+          (rough || wire.path || !changed.some(r => touches(old.box, r) && crosses(old.points, r)))) continue;
+      dirty.push({ wire, start, end, startDir, endDir, key });
+    }
+    if (!dirty.length) return;
+    routeVersion++;
+
+    const netOf = wire => `${wire.from.part.id}:${wire.from.pin}`;
+    const used = new Map();
+    const keep = (job, points, isRough = false) => {
+      routeCache.set(job.wire, { points, key: job.key, path: job.wire.path, rough: isRough, box: boxOf(points) });
+    };
+    const automatic = [];
+    for (const job of dirty) {
+      const points = job.wire.path && manualRoute(job.wire.path, job.start, job.end);
+      if (points) keep(job, points);
+      else automatic.push(job);
+    }
+    if (!automatic.length) return;
+    if (!rough) {
+      partGrid ||= buildGrid(placed.filter(part => part.kind !== "longlight" && !isNote(part)));
+      const redo = new Set(automatic.map(job => job.wire));
+      for (const [wire, route] of routeCache) if (!redo.has(wire)) occupy(used, route.points, netOf(wire));
+    }
+    const trunks = new Map(); // output -> trunk cells
+    if (!rough) {
+      const wanted = new Set(automatic.map(job => netOf(job.wire)));
+      const redo = new Set(automatic.map(job => job.wire));
+      for (const net of wanted) trunks.set(net, new Map());
+      for (const [wire, route] of routeCache) {
+        const net = netOf(wire);
+        if (wanted.has(net) && !redo.has(wire) && !route.rough) addToTrunk(trunks.get(net), route.points);
+      }
+    }
+    for (const job of automatic) {
+      const trunk = trunks.get(netOf(job.wire));
+      const points = findRoute(job.start, job.end, job.startDir, job.endDir, used, netOf(job.wire), rough, trunk);
+      if (trunk) addToTrunk(trunk, points);
+      keep(job, points, rough);
+      if (!rough) occupy(used, points, netOf(job.wire));
+    }
   }
 
   function routeWire(wire) {
-    const start = getPinPoint(wire.from.part, wire.from.pin, "output");
-    const end = getPinPoint(wire.to.part, wire.to.pin, "input");
-    const base = route(start, end);
-    const result = base.map(p => ({ ...p }));
-    const overrides = [...(wire.overrides || [])].sort((a, b) => b.segmentIndex - a.segmentIndex);
-    for (const override of overrides) {
-      if (override.segmentIndex < 0 || override.segmentIndex >= result.length - 1) continue;
-      const a = result[override.segmentIndex], b = result[override.segmentIndex + 1];
-      if (override.axis === "horizontal") {
-        result.splice(override.segmentIndex + 1, 0, { x: a.x, y: override.offset }, { x: b.x, y: override.offset });
-      } else {
-        result.splice(override.segmentIndex + 1, 0, { x: override.offset, y: a.y }, { x: override.offset, y: b.y });
-      }
+    if (!routeCache.has(wire)) refreshRoutes();
+    return routeCache.get(wire).points;
+  }
+
+  function toPath(points) {
+    return { points: points.slice(1, -1), start: points[0], end: points.at(-1) };
+  }
+
+  // The path as it is drawn now; a stored path can lag behind its parts.
+  function currentPath(wire) {
+    return toPath(simplify(routeWire(wire)));
+  }
+
+  function shiftPath(path, dx, dy) {
+    const shift = p => ({ x: p.x + dx, y: p.y + dy });
+    return { points: path.points.map(shift), start: shift(path.start), end: shift(path.end) };
+  }
+
+  // Prepares a segment for dragging, keeping a short stub on each pin.
+  function startWireDrag(wire, index) {
+    const points = routeWire(wire).map(p => ({ x: p.x, y: p.y }));
+    if (!points[index + 1]) return null;
+    const horizontal = Math.abs(points[index].y - points[index + 1].y) <= 2;
+    const stub = (from, to) => {
+      const length = Math.hypot(to.x - from.x, to.y - from.y) || 1;
+      const t = Math.min(CELL, length / 2) / length;
+      return { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+    };
+    if (index === 0) {
+      const p = stub(points[0], points[1]);
+      points.splice(1, 0, p, { ...p });
+      index = 2;
     }
-    return result;
+    if (index + 1 === points.length - 1) {
+      const p = stub(points[index + 1], points[index]);
+      points.splice(index + 1, 0, p, { ...p });
+    }
+    return { wire, index, horizontal, points };
+  }
+
+  function moveWireDrag(drag, x, y) {
+    const points = drag.points.map(p => ({ ...p }));
+    const axis = drag.horizontal ? "y" : "x";
+    const value = drag.horizontal ? y : x;
+    points[drag.index][axis] = points[drag.index + 1][axis] = value;
+    drag.wire.path = toPath(points);
+  }
+
+  // Each selected wire moves its nearest segment that runs the same way as the
+  // one grabbed, so stacked wires stay stacked and side by side ones keep apart.
+  function startWiresDrag(press) {
+    const axis = press.axis === "horizontal" ? "y" : "x";
+    const main = startWireDrag(press.wire, press.segmentIndex);
+    if (!main) return null;
+    const items = [main];
+    for (const wire of selectedWires) {
+      if (wire === press.wire || !wires.includes(wire)) continue;
+      const points = routeWire(wire);
+      let best = null;
+      for (let i = 0; i < points.length - 1; i++) {
+        const a = points[i], b = points[i + 1];
+        if (Math.abs(a[axis] - b[axis]) > 2 || Math.hypot(b.x - a.x, b.y - a.y) < 1) continue;
+        const distance = pointToSegmentDistance(press, a, b);
+        if (!best || distance < best.distance) best = { index: i, distance };
+      }
+      const drag = best && startWireDrag(wire, best.index);
+      if (drag) items.push(drag);
+    }
+    return { items, axis, origin: main.points[main.index][axis] };
+  }
+
+  function moveWiresDrag(drag, x, y) {
+    const target = Math.round((drag.axis === "y" ? y : x) / (CELL / 2)) * (CELL / 2);
+    const delta = target - drag.origin;
+    for (const item of drag.items) {
+      const value = item.points[item.index][drag.axis] + delta;
+      moveWireDrag(item, value, value);
+    }
   }
 
   function pointToSegmentDistance(p, a, b) {
@@ -541,38 +1133,108 @@ window.addEventListener("load", () => {
     let best = null;
     for (const wire of wires) {
       const points = routeWire(wire);
+      const box = routeCache.get(wire).box;
+      if (x < box.x - 8 || x > box.x + box.w + 8 || y < box.y - 8 || y > box.y + box.h + 8) continue;
       for (let i = 0; i < points.length - 1; i++) {
         const a = points[i], b = points[i + 1];
-        if (Math.abs(a.x - b.x) > 2 && Math.abs(a.y - b.y) > 2) continue;
+        const straight = Math.abs(a.x - b.x) <= 2 || Math.abs(a.y - b.y) <= 2;
         const distance = pointToSegmentDistance({ x, y }, a, b);
         if (distance <= 8 && (!best || distance < best.distance)) {
-          best = { wire, segmentIndex: i, axis: Math.abs(a.y - b.y) < 2 ? "horizontal" : "vertical", distance };
+          best = { wire, segmentIndex: i, axis: !straight ? null : Math.abs(a.y - b.y) <= 2 ? "horizontal" : "vertical", distance };
         }
       }
     }
     return best;
   }
 
-  function readInput(part, pin) {
-    return wires.some(
-      w => w.to.part.id === part.id && w.to.pin === pin && !!w.from.part.values?.[w.from.pin]
-    );
+  // Every wire lying under the pointer along the same line as the one hit.
+  function stackAt(x, y, hit) {
+    return wires.filter(wire => {
+      if (wire === hit.wire) return true;
+      const points = routeWire(wire);
+      return points.some((b, i) => {
+        if (!i) return false;
+        const a = points[i - 1];
+        const axis = Math.abs(a.y - b.y) <= 2 ? "horizontal" : Math.abs(a.x - b.x) <= 2 ? "vertical" : null;
+        return axis === hit.axis && pointToSegmentDistance({ x, y }, a, b) <= hit.distance + 1;
+      });
+    });
   }
 
+  // Built once per evaluate, so reading a pin never scans every wire.
+  let inputWires = new Map(); // part id -> pin -> wires into it
+  let combOrder = [];         // gates sorted so sources come before targets
+  let combFanout = new Map(); // gate -> combinational gates it feeds
+
+  function indexWires() {
+    inputWires = new Map();
+    for (const wire of wires) {
+      const id = wire.to.part.id;
+      if (!inputWires.has(id)) inputWires.set(id, new Map());
+      const pins = inputWires.get(id);
+      if (!pins.has(wire.to.pin)) pins.set(wire.to.pin, []);
+      pins.get(wire.to.pin).push(wire);
+    }
+
+    const gates = placed.filter(part => part.kind === "gate" && !isSequentialGate(part));
+    combFanout = new Map(gates.map(part => [part, []]));
+    const waiting = new Map(gates.map(part => [part, 0]));
+    for (const { from, to } of wires) {
+      if (!combFanout.has(from.part) || !combFanout.has(to.part)) continue;
+      combFanout.get(from.part).push(to.part);
+      waiting.set(to.part, waiting.get(to.part) + 1);
+    }
+    combOrder = gates.filter(part => !waiting.get(part));
+    for (let i = 0; i < combOrder.length; i++) {
+      for (const next of combFanout.get(combOrder[i])) {
+        waiting.set(next, waiting.get(next) - 1);
+        if (!waiting.get(next)) combOrder.push(next);
+      }
+    }
+    // Gates in feedback loops go last.
+    for (const part of gates) if (waiting.get(part)) combOrder.push(part);
+  }
+
+  function readInput(part, pin) {
+    const list = inputWires.get(part.id)?.get(pin);
+    return !!list && list.some(w => !!w.from.part.values?.[w.from.pin]);
+  }
+
+  // Only re-runs a gate when one of its sources changes.
   function settleCombinational() {
-    const combinational = placed.filter(part => part.kind === "gate" && !isSequentialGate(part));
-    const maxPasses = Math.max(8, combinational.length * 6 + 6);
-    for (let pass = 0; pass < maxPasses; pass++) {
+    const queue = combOrder.slice();
+    const queued = new Set(queue);
+    const limit = queue.length * 12 + 100; // stops oscillating loops
+    for (let i = 0; i < queue.length && i < limit; i++) {
+      const part = queue[i];
+      queued.delete(part);
+      const inputs = {};
+      for (const pin in part.def.inputs) inputs[pin] = readInput(part, pin);
+      const previous = part.values;
+      runGate(part, inputs);
       let changed = false;
-      for (const part of combinational) {
+      for (const pin in part.def.outputs) if (!!previous[pin] !== !!part.values[pin]) changed = true;
+      if (!changed) continue;
+      for (const next of combFanout.get(part)) {
+        if (!queued.has(next)) { queued.add(next); queue.push(next); }
+      }
+    }
+  }
+
+  // SET/CLR style inputs: apply at once, repeating until the circuit settles.
+  function applyOverrides() {
+    const overridable = placed.filter(part => part.def?.applyOverride);
+    for (let pass = 0; pass <= overridable.length * 2; pass++) {
+      let changed = false;
+      for (const part of overridable) {
         const inputs = Object.fromEntries(Object.keys(part.def.inputs).map(pin => [pin, readInput(part, pin)]));
-        const previous = { ...part.values };
-        runGate(part, inputs);
-        for (const pin of Object.keys(part.def.outputs)) {
-          if (!!previous[pin] !== !!part.values[pin]) changed = true;
-        }
+        const q = !!part.state.q, clk = !!part.state.prevClk;
+        part.def.applyOverride(inputs, part.state);
+        part.values.q = !!part.state.q;
+        if (q !== !!part.state.q || clk !== !!part.state.prevClk) changed = true;
       }
       if (!changed) break;
+      settleCombinational();
     }
   }
 
@@ -602,6 +1264,7 @@ window.addEventListener("load", () => {
   }
 
   function evaluate() {
+    indexWires();
     for (const part of placed) {
       if (part.kind === "button" || part.kind === "clock") part.values = { q: !!part.on };
       else if (part.kind === "light" || part.kind === "longlight") part.values = { a: false };
@@ -617,6 +1280,7 @@ window.addEventListener("load", () => {
     }
 
     settleCombinational();
+    applyOverrides();
 
     for (const part of placed) {
       if (part.kind === "light" || part.kind === "longlight") {
@@ -652,7 +1316,7 @@ window.addEventListener("load", () => {
     }
   }, 20);
 
-  function roundedPath(points) {
+  function roundedPath(points, path) {
     if (points.length < 2) return;
     const clean = [points[0]];
     for (let i = 1; i < points.length - 1; i++) {
@@ -662,13 +1326,11 @@ window.addEventListener("load", () => {
     }
     clean.push(points.at(-1));
     if (clean.length === 2) {
-      ctx.beginPath();
-      ctx.moveTo(clean[0].x, clean[0].y);
-      ctx.lineTo(clean[1].x, clean[1].y);
+      path.moveTo(clean[0].x, clean[0].y);
+      path.lineTo(clean[1].x, clean[1].y);
       return;
     }
-    ctx.beginPath();
-    ctx.moveTo(clean[0].x, clean[0].y);
+    path.moveTo(clean[0].x, clean[0].y);
     for (let i = 1; i < clean.length - 1; i++) {
       const prev = clean[i - 1], p = clean[i], next = clean[i + 1];
       const radius = Math.min(
@@ -684,23 +1346,168 @@ window.addEventListener("load", () => {
         x: p.x + ((next.x - p.x) * radius) / Math.max(1, Math.hypot(next.x - p.x, next.y - p.y)),
         y: p.y + ((next.y - p.y) * radius) / Math.max(1, Math.hypot(next.x - p.x, next.y - p.y))
       };
-      ctx.lineTo(before.x, before.y);
-      ctx.quadraticCurveTo(p.x, p.y, after.x, after.y);
+      path.lineTo(before.x, before.y);
+      path.quadraticCurveTo(p.x, p.y, after.x, after.y);
     }
-    ctx.lineTo(clean.at(-1).x, clean.at(-1).y);
+    path.lineTo(clean.at(-1).x, clean.at(-1).y);
   }
 
-  function drawWire(wire) {
-    const active = !!wire.from.part.values?.[wire.from.pin];
-    const points = routeWire(wire);
+  const wireShapes = new WeakMap(); // route points -> Path2D
 
-    roundedPath(points);
-    ctx.strokeStyle = active ? "#fff" : "#555";
-    ctx.lineWidth = active ? 3 : 2;
-    ctx.shadowBlur = active ? 10 : 0;
-    ctx.shadowColor = active ? "#fff" : "transparent";
-    ctx.stroke();
-    ctx.shadowBlur = 0;
+  function wireShape(points) {
+    let shape = wireShapes.get(points);
+    if (!shape) {
+      shape = new Path2D();
+      roundedPath(points, shape);
+      wireShapes.set(points, shape);
+    }
+    return shape;
+  }
+
+  // How far along the segment p -> q is already covered by drawn wire.
+  function coveredLength(lines, p, q) {
+    const flat = p.y === q.y;
+    const list = lines.get(flat ? `h${p.y}` : `v${p.x}`);
+    const from = flat ? p.x : p.y, to = flat ? q.x : q.y;
+    const sign = Math.sign(to - from);
+    let at = from;
+    for (let moved = true; moved && list;) {
+      moved = false;
+      for (const [low, high] of list) {
+        const far = sign > 0 ? Math.min(high, to) : Math.max(low, to);
+        if (low <= at && at <= high && (far - at) * sign > 0) { at = far; moved = true; }
+      }
+    }
+    return Math.abs(at - from);
+  }
+
+  // Distance from p to where drawn wire next begins on the segment p -> q.
+  function freeLength(lines, p, q) {
+    const flat = p.y === q.y;
+    const list = lines.get(flat ? `h${p.y}` : `v${p.x}`) || [];
+    const from = flat ? p.x : p.y, to = flat ? q.x : q.y;
+    const sign = Math.sign(to - from);
+    let free = Math.abs(to - from);
+    for (const [low, high] of list) {
+      const gap = ((sign > 0 ? low : high) - from) * sign;
+      if (gap > 0.01 && gap < free) free = gap;
+    }
+    return free;
+  }
+
+  // The stretches of a route that are not underneath wire already drawn.
+  // Each overlaps its neighbour by 12px so corners still join up.
+  function uncoveredPieces(lines, points) {
+    const at = [0]; // distance along the route of each point
+    for (let i = 1; i < points.length; i++) at.push(at[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y));
+    const ranges = [];
+    for (let i = 0; i < points.length - 1; i++) {
+      const p = points[i], q = points[i + 1], length = at[i + 1] - at[i];
+      const straight = p.x === q.x || p.y === q.y;
+      for (let done = 0; done < length - 0.01;) {
+        const here = { x: p.x + (q.x - p.x) * done / length, y: p.y + (q.y - p.y) * done / length };
+        const covered = straight ? coveredLength(lines, here, q) : 0;
+        if (covered > 0.01) { done += covered; continue; }
+        const free = straight ? freeLength(lines, here, q) : length - done;
+        const start = at[i] + done, last = ranges.at(-1);
+        if (last && start - last[1] < 0.02) last[1] = start + free;
+        else ranges.push([start, start + free]);
+        done += free;
+      }
+    }
+    const pointAt = (i, d) => {
+      const t = (d - at[i]) / (at[i + 1] - at[i] || 1);
+      return { x: points[i].x + (points[i + 1].x - points[i].x) * t, y: points[i].y + (points[i + 1].y - points[i].y) * t };
+    };
+    return ranges.map(([from, to]) => {
+      from = Math.max(0, from - 12);
+      to = Math.min(at.at(-1), to + 12);
+      const piece = [];
+      for (let i = 0; i < points.length - 1; i++) {
+        if (at[i + 1] <= from || at[i] >= to) continue;
+        if (!piece.length) piece.push(pointAt(i, Math.max(from, at[i])));
+        piece.push(pointAt(i, Math.min(to, at[i + 1])));
+      }
+      return piece;
+    });
+  }
+
+  function addLines(lines, points) {
+    for (let i = 0; i < points.length - 1; i++) {
+      const p = points[i], q = points[i + 1];
+      const flat = p.y === q.y;
+      if (!flat && p.x !== q.x) continue;
+      const key = flat ? `h${p.y}` : `v${p.x}`;
+      const a = flat ? p.x : p.y, b = flat ? q.x : q.y;
+      if (!lines.has(key)) lines.set(key, []);
+      lines.get(key).push([Math.min(a, b), Math.max(a, b)]);
+    }
+  }
+
+  // Wires from one output are treated as one: each only contributes the stretch
+  // after it splits off. Worked out again only when a route changes.
+  const stemCache = new WeakMap(); // wire list -> { version, stems }
+
+  function stemsOf(list) {
+    const cached = stemCache.get(list);
+    if (cached && cached.version === routeVersion && cached.count === list.length) return cached.stems;
+    const nets = new Map();
+    const stems = [];
+    for (const wire of list) {
+      const points = routeWire(wire);
+      const net = `${wire.from.part.id}:${wire.from.pin}`;
+      if (!nets.has(net)) nets.set(net, new Map());
+      for (const piece of uncoveredPieces(nets.get(net), points)) {
+        const shape = new Path2D();
+        roundedPath(piece, shape);
+        stems.push({ wire, shape, box: boxOf(piece) });
+      }
+      addLines(nets.get(net), points);
+    }
+    stemCache.set(list, { version: routeVersion, count: list.length, stems });
+    return stems;
+  }
+
+  // All wires of one state are stroked together. The glow is a wide faint
+  // stroke, which is far cheaper than a shadow blur.
+  function drawWires(list, view) {
+    const off = new Path2D(), on = new Path2D();
+    for (const { wire, shape, box } of stemsOf(list)) {
+      if (!touches(box, view)) continue;
+      (wire.from.part.values?.[wire.from.pin] ? on : off).addPath(shape);
+    }
+    strokeWires(off, on);
+  }
+
+  // Each look of a gate is drawn once, glow included, then copied.
+  const sprites = new Map(); // def -> Map(look -> canvas)
+  let spriteCount = 0, spriteZoom = 0;
+  const PAD = 24;
+
+  function drawCachedGate(part) {
+    if (camera.zoom !== spriteZoom || spriteCount > 600) {
+      sprites.clear();
+      spriteCount = 0;
+      spriteZoom = camera.zoom;
+    }
+    const { def } = part;
+    let look = `${part.rotation || 0}${part.invert ? "i" : ""}:`;
+    for (const pin in def.inputs) look += part.values[pin] ? 1 : 0;
+    for (const pin in def.outputs) look += part.values[pin] ? 1 : 0;
+    if (!sprites.has(def)) sprites.set(def, new Map());
+    const size = Math.max(def.width || SIZE, def.height || SIZE) + PAD * 2;
+    let sprite = sprites.get(def).get(look);
+    if (!sprite) {
+      sprite = document.createElement("canvas");
+      sprite.width = sprite.height = Math.ceil(size * camera.zoom);
+      const g = sprite.getContext("2d");
+      g.scale(camera.zoom, camera.zoom);
+      drawGate(g, part, (size - (def.width || SIZE)) / 2, (size - (def.height || SIZE)) / 2, SIZE);
+      sprites.get(def).set(look, sprite);
+      spriteCount++;
+    }
+    const [cx, cy] = gateCentre(part);
+    ctx.drawImage(sprite, cx - size / 2, cy - size / 2, size, size);
   }
 
   function drawButton(part) {
@@ -767,6 +1574,7 @@ window.addEventListener("load", () => {
   }
 
   function drawHoverControls(part) {
+    if (isNote(part)) return;
     const b = bounds(part);
     ctx.save();
     if (part.kind === "gate" && !part.def.draw) {
@@ -811,7 +1619,191 @@ window.addEventListener("load", () => {
     ctx.restore();
   }
 
+  // Many events can arrive per screen refresh; draw only once for all of them.
+  let framePending = false;
   function render() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => { framePending = false; drawFrame(); });
+  }
+
+  // The visible part of the board, with room for glows.
+  function viewRect() {
+    return {
+      x: -camera.x / camera.zoom - 40, y: -camera.y / camera.zoom - 40,
+      w: canvas.width / camera.zoom + 80, h: canvas.height / camera.zoom + 80
+    };
+  }
+
+  function drawPart(part) {
+    if (part.kind === "gate") {
+      drawCachedGate(part);
+      if (part.def?.partKind === "key-button") window.KeyButton?.drawOverlay(ctx, part, SIZE);
+    }
+    if (part.kind === "button") drawButton(part);
+    if (part.kind === "light") drawLight(part);
+    if (part.kind === "longlight") drawLongLight(part);
+    if (part.kind === "clock") drawClock(part);
+    if (part.kind === "text") drawText(part);
+  }
+
+  function drawParts(parts, view) {
+    for (const part of parts) if (part.kind === "box") drawBox(part.x, part.y, part.w, part.h);
+    for (const part of parts) {
+      if (part.kind === "box" || (part.kind !== "text" && !touches(bounds(part), view))) continue;
+      drawPart(part);
+    }
+  }
+
+  function drawOverlaps(parts) {
+    for (const part of parts) {
+      const m = maskFor(part);
+      ctx.drawImage(m.canvas, part.x + m.dx, part.y + m.dy);
+    }
+  }
+
+  function drawSelection() {
+    ctx.save();
+    ctx.strokeStyle = "#ffd84a"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+    for (const part of selectedParts) {
+      const b = bounds(part);
+      ctx.strokeRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8);
+    }
+    ctx.restore();
+  }
+
+  // ---- dragging: paint the still parts once, then only redraw what moves ----
+  const LIVE_ROUTE_LIMIT = 24; // more connections than this are stretched instead
+
+  function startScene() {
+    const moving = new Set(dragParts.map(d => d.part));
+    const still = placed.filter(part => !moving.has(part));
+    const [lead, leadX, leadY] = [dragParts[0].part, dragParts[0].x, dragParts[0].y];
+    const scene = {
+      moving, still, lead, leadX, leadY,
+      size: `${placed.length},${wires.length}`,
+      inner: [], outer: [], stillWires: [], lines: new Map(), used: new Map(), blocked: new Map(),
+      layer: document.createElement("canvas"), view: ""
+    };
+    for (const wire of wires) {
+      const points = routeWire(wire);
+      const from = moving.has(wire.from.part), to = moving.has(wire.to.part);
+      if (from && to) scene.inner.push(wire);
+      else if (from || to) scene.outer.push({ wire, path: toPath(simplify(points)) });
+      else {
+        scene.stillWires.push(wire);
+        occupy(scene.used, points, `${wire.from.part.id}:${wire.from.pin}`);
+      }
+    }
+    const solid = still.filter(part => !isNote(part));
+    scene.grid = buildGrid(solid);
+    scene.routeGrid = buildGrid(solid.filter(part => part.kind !== "longlight"));
+    // Where the still layer already has wire, so live wires do not paint over it.
+    for (const wire of scene.stillWires) {
+      const net = `${wire.from.part.id}:${wire.from.pin}`;
+      if (!scene.lines.has(net)) scene.lines.set(net, new Map());
+      addLines(scene.lines.get(net), routeWire(wire));
+    }
+    scene.innerStems = stemsOf(scene.inner);
+    const hit = collidingParts();
+    scene.overlaps = still.filter(part => hit.has(part) && !isNote(part));
+    return scene;
+  }
+
+  function paintLayer(scene) {
+    const screen = ctx;
+    scene.layer.width = canvas.width;
+    scene.layer.height = canvas.height;
+    ctx = scene.layer.getContext("2d");
+    drawGrid();
+    ctx.translate(camera.x, camera.y);
+    ctx.scale(camera.zoom, camera.zoom);
+    const view = viewRect();
+    for (const part of scene.still) if (part.kind === "box") drawBox(part.x, part.y, part.w, part.h);
+    drawWires(scene.stillWires, view);
+    drawParts(scene.still.filter(part => part.kind !== "box"), view);
+    drawOverlaps(scene.overlaps);
+    ctx = screen;
+  }
+
+  function strokeWires(off, on) {
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "#555"; ctx.lineWidth = 2; ctx.stroke(off);
+    ctx.strokeStyle = "rgba(255,255,255,.18)"; ctx.lineWidth = 8; ctx.stroke(on);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.stroke(on);
+  }
+
+  // A wire with one end moving: routed properly while there are only a few.
+  function liveRoute(scene, { wire, path }, trunk) {
+    const start = getPinPoint(wire.from.part, wire.from.pin, "output");
+    const end = getPinPoint(wire.to.part, wire.to.pin, "input");
+    const fitted = (wire.path || scene.outer.length > LIVE_ROUTE_LIMIT) && manualRoute(wire.path || path, start, end);
+    if (fitted) return fitted;
+    loose = [wire.from.part, wire.to.part].filter(part => scene.moving.has(part));
+    const points = findRoute(
+      start, end,
+      pinDir(wire.from.part, wire.from.pin, "output"), pinDir(wire.to.part, wire.to.pin, "input"),
+      scene.used, `${wire.from.part.id}:${wire.from.pin}`, scene.outer.length > LIVE_ROUTE_LIMIT, trunk
+    );
+    loose = [];
+    return points;
+  }
+
+  function drawDragFrame() {
+    if (!dragScene || dragScene.size !== `${placed.length},${wires.length}`) dragScene = startScene();
+    const scene = dragScene;
+    const viewKey = `${camera.x},${camera.y},${camera.zoom},${canvas.width},${canvas.height}`;
+    if (scene.view !== viewKey) { scene.view = viewKey; paintLayer(scene); }
+    ctx.drawImage(scene.layer, 0, 0);
+
+    ctx.save();
+    ctx.translate(camera.x, camera.y);
+    ctx.scale(camera.zoom, camera.zoom);
+    const view = viewRect();
+
+    const off = new Path2D(), on = new Path2D();
+    const pathFor = wire => wire.from.part.values?.[wire.from.pin] ? on : off;
+
+    // Wires between two moving parts keep their shape and simply slide.
+    const slide = new DOMMatrix().translate(scene.lead.x - scene.leadX, scene.lead.y - scene.leadY);
+    for (const { wire, shape } of scene.innerStems) pathFor(wire).addPath(shape, slide);
+
+    const gridNow = [partGrid, blockedCache];
+    [partGrid, blockedCache] = [scene.routeGrid, scene.blocked];
+    const trunks = new Map(), drawn = new Map();
+    for (const job of scene.outer) {
+      const net = `${job.wire.from.part.id}:${job.wire.from.pin}`;
+      if (!trunks.has(net)) {
+        trunks.set(net, new Map());
+        drawn.set(net, new Map([...(scene.lines.get(net) || [])].map(([key, list]) => [key, list.slice()])));
+      }
+      const points = liveRoute(scene, job, trunks.get(net));
+      addToTrunk(trunks.get(net), points);
+      for (const piece of uncoveredPieces(drawn.get(net), points)) roundedPath(piece, pathFor(job.wire));
+      addLines(drawn.get(net), points);
+    }
+    strokeWires(off, on);
+    [partGrid, blockedCache] = gridNow;
+
+    drawParts(scene.moving, view);
+
+    const red = new Set();
+    for (const part of scene.moving) {
+      if (isNote(part)) continue;
+      eachBucket(bounds(part), 8, key => {
+        for (const other of scene.grid.get(key) || []) {
+          if (overlap(part, other)) red.add(part).add(other);
+        }
+      });
+    }
+    drawOverlaps(red);
+    drawSelection();
+    ctx.restore();
+  }
+
+  function drawFrame() {
+    if (held && dragMoved) return drawDragFrame();
+    dragScene = null;
     drawGrid();
     evaluate();
 
@@ -819,20 +1811,29 @@ window.addEventListener("load", () => {
     ctx.translate(camera.x, camera.y);
     ctx.scale(camera.zoom, camera.zoom);
 
-    for (const wire of wires) drawWire(wire);
-    for (const part of placed) {
-      if (part.kind === "gate") {
-        drawGate(ctx, part, part.x, part.y, SIZE);
-        if (part.def?.partKind === "key-button") {
-          window.KeyButton?.drawOverlay(ctx, part, SIZE);
-        }
-      }
-      if (part.kind === "button") drawButton(part);
-      if (part.kind === "light") drawLight(part);
-      if (part.kind === "longlight") drawLongLight(part);
-      if (part.kind === "clock") drawClock(part);
+    refreshRoutes();
+    const view = viewRect();
+    for (const part of placed) if (part.kind === "box") drawBox(part.x, part.y, part.w, part.h);
+    drawWires(wires, view);
+    drawParts(placed.filter(part => part.kind !== "box"), view);
+    if (tool?.first && hoverPoint) {
+      const [ax, ay] = tool.first;
+      drawBox(ax, ay, Math.round(hoverPoint[0] / 8) * 8 - ax, Math.round(hoverPoint[1] / 8) * 8 - ay);
     }
     if (!playMode) {
+      for (const part of collidingParts()) {
+        const m = maskFor(part);
+        ctx.drawImage(m.canvas, part.x + m.dx, part.y + m.dy);
+      }
+      if (selectedWires.length) {
+        ctx.save();
+        ctx.strokeStyle = "#ffd84a"; ctx.lineWidth = 4; ctx.setLineDash([8, 5]);
+        const marked = new Path2D();
+        const live = new Set(wires);
+        for (const wire of selectedWires) if (live.has(wire)) marked.addPath(wireShape(routeWire(wire)));
+        ctx.stroke(marked);
+        ctx.restore();
+      }
       ctx.save();
       ctx.strokeStyle = "#ffd84a"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
       ctx.shadowBlur = 8; ctx.shadowColor = "#ffd84a";
@@ -899,6 +1900,30 @@ window.addEventListener("load", () => {
     input.select();
   }
 
+  function askText(current, apply) {
+    closeValueBox();
+    const form = document.createElement("form");
+    form.style.cssText = "position:fixed;z-index:6;left:50%;top:70px;transform:translateX(-50%);padding:10px 12px;border:1px solid #777;border-radius:8px;background:#111;color:#ddd;font:12px monospace;";
+    form.innerHTML = `<label>Text <input style="width:220px;background:#000;color:#fff;border:1px solid #555;font:inherit;padding:3px"></label> <button>OK</button>`;
+    const input = form.querySelector("input");
+    input.value = current;
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      const text = input.value.trim();
+      closeValueBox();
+      if (text) apply(text);
+      render();
+    });
+    form.addEventListener("keydown", e => {
+      e.stopPropagation();
+      if (e.key === "Escape") closeValueBox();
+    });
+    document.body.appendChild(form);
+    valueBox = form;
+    input.focus();
+    input.select();
+  }
+
   function setBits(part, bits) {
     if (!placed.includes(part) || bits === part.def.bits) return;
     pushHistory();
@@ -909,13 +1934,19 @@ window.addEventListener("load", () => {
       if ((from.part === part && !(from.pin in part.def.outputs)) ||
           (to.part === part && !(to.pin in part.def.inputs))) wires.splice(i, 1);
     }
-    // Shift right if the new size covers another part.
-    for (let i = 0; i < 500 && placed.some(other => other !== part && overlap(part, other)); i++) part.x += UNIT;
     status.textContent = `${part.name}: ${bits} bit${bits === 1 ? "" : "s"}`;
     render();
   }
 
   function editValue(part) {
+    if (part.kind === "text") {
+      askText(part.text, text => {
+        if (!placed.includes(part)) return;
+        pushHistory();
+        part.text = text;
+      });
+      return;
+    }
     if (part.kind === "clock") {
       askNumber("Clock Hz", part.hz, 0.1, 20, hz => {
         if (!placed.includes(part)) return;
@@ -934,7 +1965,14 @@ window.addEventListener("load", () => {
     if (playMode) return;
     const [x, y] = getPosition(e);
     const part = placed.findLast(p => contains(p, x, y));
-    if (part) editValue(part);
+    if (part) return editValue(part);
+    const segment = findWireSegment(x, y);
+    if (segment?.wire.path) {
+      pushHistory();
+      segment.wire.path = null;
+      status.textContent = "Wire auto-routed";
+      render();
+    }
   });
   canvas.addEventListener("mousedown", closeValueBox);
 
@@ -946,7 +1984,118 @@ window.addEventListener("load", () => {
     render();
   }
 
+  // ---- replace (I): swap the selected parts for one picked from the menu ----
+  let replacing = null; // parts waiting to be swapped
+
+  function startReplace() {
+    const targets = (selectedParts.length ? selectedParts : [hoverPart || selectedPart])
+      .filter(part => part && !isNote(part));
+    if (!targets.length) { status.textContent = "Select a part first"; return; }
+    endTool();
+    replacing = targets;
+    status.textContent = `Replace ${targets.length} part${targets.length === 1 ? "" : "s"}: click one in the menu (Esc cancels)`;
+  }
+
+  function pinNames(part, side) {
+    if (part.kind === "gate") return Object.keys(part.def[side]);
+    if (side === "outputs") return part.kind === "button" || part.kind === "clock" ? ["q"] : [];
+    return part.kind === "light" || part.kind === "longlight" ? ["a"] : [];
+  }
+
+  // Old pin -> new pin: same name first, then same position, then any spare.
+  function mapPins(oldPins, newPins, connected) {
+    const map = new Map();
+    const free = new Set(newPins);
+    for (const pin of connected) {
+      if (free.delete(pin)) map.set(pin, pin);
+    }
+    for (const pin of connected) {
+      if (map.has(pin)) continue;
+      const samePlace = newPins[oldPins.indexOf(pin)];
+      const target = free.has(samePlace) ? samePlace : free.values().next().value;
+      if (target === undefined) continue;
+      free.delete(target);
+      map.set(pin, target);
+    }
+    return map;
+  }
+
+  function buildReplacement(old, kind, name, variant) {
+    let part;
+    if (kind === "gate") {
+      part = createGate(name, variant);
+      if (part.def.coder && old.def?.coder) part.def = window.makeCoderDef(part.def.coder, old.def.bits);
+      if (old.kind === "gate") {
+        // Flip-flops and latches keep what they were storing.
+        for (const key of ["q", "prevClk"]) if (old.state[key] !== undefined) part.state[key] = old.state[key];
+        if (old.key && part.key) part.key = old.key;
+      }
+    } else {
+      part = { id: crypto.randomUUID(), kind, values: {} };
+      if (kind === "button" || kind === "clock") {
+        part.on = false;
+        part.values = { q: false };
+      }
+      if (kind === "clock") {
+        part.hz = old.hz || 1;
+        part.lastToggle = performance.now();
+      }
+    }
+    // Long lights turn in 45 degree steps, everything else in 90.
+    const steps = old.kind === "longlight" ? 8 : 4;
+    const turn = (old.rotation || 0) / steps;
+    part.rotation = Math.round(turn * (kind === "longlight" ? 8 : 4)) % (kind === "longlight" ? 8 : 4);
+    // Keep the same centre.
+    const before = bounds(old);
+    const cx = before.x + before.w / 2, cy = before.y + before.h / 2;
+    part.x = 0; part.y = 0;
+    const after = bounds(part);
+    const offsetX = after.x + after.w / 2, offsetY = after.y + after.h / 2;
+    part.x = Math.round((cx - offsetX) / DRAG_STEP) * DRAG_STEP;
+    part.y = Math.round((cy - offsetY) / DRAG_STEP) * DRAG_STEP;
+    return part;
+  }
+
+  function replaceParts(kind, name, variant) {
+    const targets = replacing.filter(part => placed.includes(part));
+    replacing = null;
+    if (!targets.length) return;
+    pushHistory();
+    let dropped = 0;
+    const added = targets.map(old => {
+      const part = buildReplacement(old, kind, name, variant);
+      const maps = {};
+      for (const [side, end] of [["outputs", "from"], ["inputs", "to"]]) {
+        const connected = [...new Set(wires.filter(w => w[end].part === old).map(w => w[end].pin))];
+        maps[end] = mapPins(pinNames(old, side), pinNames(part, side), connected);
+      }
+      for (let i = wires.length - 1; i >= 0; i--) {
+        const wire = wires[i];
+        let keep = true;
+        for (const end of ["from", "to"]) {
+          if (wire[end].part !== old) continue;
+          const pin = maps[end].get(wire[end].pin);
+          if (pin === undefined) keep = false;
+          else wire[end] = { ...wire[end], part, pin };
+        }
+        if (!keep) { wires.splice(i, 1); dropped++; }
+      }
+      if (old.def?.partKind === "key-button") window.KeyButton?.unregister(old);
+      placed[placed.indexOf(old)] = part;
+      if (part.def?.partKind === "key-button") window.KeyButton?.register(part);
+      return part;
+    });
+    selectedParts = added; selectedPart = added.at(-1);
+    hoverPart = null; hoveredPart = null; pendingOutput = null; selectedWires = [];
+    render();
+    status.textContent = `Replaced ${added.length} part${added.length === 1 ? "" : "s"}` +
+      (dropped ? ` (${dropped} wire${dropped === 1 ? "" : "s"} had no matching pin)` : "");
+    if (added.length === 1 && added[0].def?.coder && !targets[0].def?.coder) editValue(added[0]);
+  }
+
   function addPart(kind, name, x, y, variant = false) {
+    if (kind === "box" || kind === "text") { replacing = null; startTool(kind); return null; }
+    if (replacing) { replaceParts(kind, name, variant); return null; }
     let part;
     if (kind === "gate") {
       part = createGate(name, variant);
@@ -1017,7 +2166,15 @@ window.addEventListener("load", () => {
     if (e.button !== 0) return;
 
     const [x, y] = getPosition(e);
-    const activeControlPart = hoverPart || (!playMode ? selectedPart : null);
+    replacing = null;
+    if (tool && !playMode) {
+      e.preventDefault(); // keeps focus in the text box that may open
+      toolClick(x, y);
+      render();
+      return;
+    }
+    let activeControlPart = hoverPart || (!playMode ? selectedPart : null);
+    if (activeControlPart && isNote(activeControlPart)) activeControlPart = null;
     if (playMode) {
       const part = placed.findLast(p => contains(p, x, y));
       if (part?.kind === "button") {
@@ -1041,6 +2198,10 @@ window.addEventListener("load", () => {
           deleteParts([activeControlPart]);
           return;
         }
+        if (selectedParts.length > 1 && selectedParts.includes(activeControlPart)) {
+          rotateGroup(selectedParts);
+          return;
+        }
         if (["gate", "button", "light", "longlight", "clock"].includes(activeControlPart.kind)) {
           pushHistory();
           activeControlPart.rotation = ((activeControlPart.rotation || 0) + 1) % (activeControlPart.kind === "longlight" ? 8 : 4);
@@ -1057,30 +2218,25 @@ window.addEventListener("load", () => {
       if (hit.kind === "input" && pendingOutput) {
         if (pendingOutput.part.id !== hit.part.id) {
           pushHistory();
-          wires.push({ from: pendingOutput, to: hit, overrides: [] });
+          wires.push({ from: pendingOutput, to: hit, path: null });
           status.textContent = "Wire connected";
         }
         pendingOutput = null; render(); return;
       }
     }
     const clickedPart = placed.findLast(p => contains(p, x, y));
-    if (!playMode && !clickedPart) {
+    const previousWires = selectedWires;
+    if (!e.shiftKey) selectedWires = [];
+    if (!clickedPart) {
       const wireSegment = findWireSegment(x, y);
       if (wireSegment) {
-        pushHistory();
-        wireSegment.wire.overrides ||= [];
-        const existing = wireSegment.wire.overrides.find(o => o.segmentIndex === wireSegment.segmentIndex);
-        if (existing) draggedWire = { wire: wireSegment.wire, override: existing };
-        else {
-          const override = {
-            segmentIndex: wireSegment.segmentIndex,
-            axis: wireSegment.axis,
-            offset: wireSegment.axis === "horizontal" ? snapPoint(x, y)[1] : snapPoint(x, y)[0]
-          };
-          wireSegment.wire.overrides.push(override);
-          draggedWire = { wire: wireSegment.wire, override };
-        }
-        status.textContent = "Moving wire";
+        const stack = stackAt(x, y, wireSegment);
+        const keep = previousWires.includes(wireSegment.wire);
+        selectedWires = keep || e.shiftKey ? [...new Set([...previousWires, ...stack])] : stack;
+        selectedPart = null; selectedParts = []; hoverPart = null; pendingOutput = null;
+        wirePress = { ...wireSegment, x, y, stack };
+        status.textContent = `${selectedWires.length === 1 ? "Wire" : `${selectedWires.length} wires`} selected - drag to move, Delete to remove`;
+        render();
         return;
       }
     }
@@ -1098,16 +2254,14 @@ window.addEventListener("load", () => {
         selectedPart = clickedPart;
       }
       held = clickedPart;
+      dragMoved = false;
       dragHistorySnapshot = snapshotBoard();
       dragOffset = [x - clickedPart.x, y - clickedPart.y];
       dragStarts = new Map((selectedParts.includes(clickedPart) ? selectedParts : [clickedPart]).map(p => [p.id, [p.x, p.y]]));
-      dragWireOverrides = new Map();
-      const movingIds = new Set(dragStarts.keys());
-      for (const wire of wires) {
-        if (movingIds.has(wire.from.part.id) && movingIds.has(wire.to.part.id)) {
-          dragWireOverrides.set(wire, (wire.overrides || []).map(o => ({ ...o })));
-        }
-      }
+      dragWires = wires
+        .filter(w => w.path && dragStarts.has(w.from.part.id) && dragStarts.has(w.to.part.id))
+        .map(wire => ({ wire, path: currentPath(wire) }));
+      dragParts = [...dragStarts].map(([id, [startX, startY]]) => ({ part: placed.find(p => p.id === id), x: startX, y: startY }));
       status.textContent = "Part selected";
       render();
     } else {
@@ -1118,7 +2272,7 @@ window.addEventListener("load", () => {
       }
       hoverPart = null;
       hoveredPart = null;
-      boxSelect = { startX: x, startY: y, curX: x, curY: y };
+      boxSelect = { startX: x, startY: y, curX: x, curY: y, wires: selectedWires.slice() };
       status.textContent = "Selecting...";
       render();
     }
@@ -1134,11 +2288,25 @@ window.addEventListener("load", () => {
 
     const [x, y] = getPosition(e);
     hoverPoint = [x, y];
+    if (tool) { if (tool.first) render(); return; }
+
+    if (wirePress?.axis && Math.hypot(x - wirePress.x, y - wirePress.y) > 6) {
+      const press = wirePress;
+      wirePress = null;
+      pushHistory();
+      draggedWire = startWiresDrag(press);
+      const count = draggedWire?.items.length || 0;
+      status.textContent = count > 1 ? `Moving ${count} wires` : "Moving wire";
+    }
 
     if (boxSelect) {
       boxSelect.curX = x;
       boxSelect.curY = y;
-      const matched = placed.filter(part => rectIntersectsBounds(boxSelect, bounds(part)));
+      const matched = placed.filter(part => part.kind === "box"
+        // A box is only drag-selected when the selection covers all of it.
+        ? Math.min(boxSelect.startX, boxSelect.curX) <= part.x && Math.max(boxSelect.startX, boxSelect.curX) >= part.x + part.w &&
+          Math.min(boxSelect.startY, boxSelect.curY) <= part.y && Math.max(boxSelect.startY, boxSelect.curY) >= part.y + part.h
+        : rectIntersectsBounds(boxSelect, bounds(part)));
       if (e.shiftKey) {
         const set = new Set(selectedParts);
         for (const p of matched) set.add(p);
@@ -1147,12 +2315,19 @@ window.addEventListener("load", () => {
         selectedParts = matched;
       }
       selectedPart = selectedParts.at(-1) || null;
+      // Any wire passing through the box is selected too.
+      const area = {
+        x: Math.min(boxSelect.startX, x), y: Math.min(boxSelect.startY, y),
+        w: Math.abs(x - boxSelect.startX), h: Math.abs(y - boxSelect.startY)
+      };
+      const caught = wires.filter(wire => crosses(routeWire(wire), area));
+      selectedWires = e.shiftKey ? [...new Set([...boxSelect.wires, ...caught])] : caught;
       render();
       return;
     }
 
     const previousHoverPart = hoverPart;
-    hoveredPart = playMode
+    hoveredPart = playMode || held
       ? null
       : (placed.findLast(part => contains(part, x, y)) || null);
     hoverPart = null;
@@ -1166,32 +2341,29 @@ window.addEventListener("load", () => {
       canvas.style.cursor = findWireSegment(x, y) ? "grab" : "default";
     }
     if (draggedWire) {
-      const [sx, sy] = snapPoint(x, y);
-      draggedWire.override.offset = draggedWire.override.axis === "horizontal" ? sy : sx;
+      moveWiresDrag(draggedWire, x, y);
       render();
     } else if (held) {
-      const [sx, sy] = snapPoint(x - dragOffset[0], y - dragOffset[1]);
       const [originX, originY] = dragStarts.get(held.id) || [held.x, held.y];
-      const dx = sx - originX, dy = sy - originY;
-      const moving = dragStarts.size ? [...dragStarts.keys()].map(id => placed.find(p => p.id === id)).filter(Boolean) : [held];
-      for (const part of moving) {
-        const [startX, startY] = dragStarts.get(part.id);
-        part.x = startX + dx; part.y = startY + dy;
-      }
-      for (const [wire, overrides] of dragWireOverrides) {
-        wire.overrides = overrides.map(o => ({ ...o, offset: o.offset + (o.axis === "horizontal" ? dy : dx) }));
-      }
-      const collision = moving.some(a => placed.some(b => b !== a && overlap(a, b)));
-      if (collision) {
-        for (const part of moving) { const [startX, startY] = dragStarts.get(part.id); part.x = startX; part.y = startY; }
-        for (const [wire, overrides] of dragWireOverrides) wire.overrides = overrides.map(o => ({ ...o }));
-      }
+      // Text on its own can sit anywhere; everything else snaps.
+      const step = dragParts.every(d => d.part.kind === "text") ? 1 : DRAG_STEP;
+      const dx = Math.round((x - dragOffset[0] - originX) / step) * step;
+      const dy = Math.round((y - dragOffset[1] - originY) / step) * step;
+      // Nothing to redraw until the next grid position.
+      if (dx === held.x - originX && dy === held.y - originY) return;
+      dragMoved = true;
+      moveDragged(dx, dy);
       render();
     } else if (previousHoverPart !== hoverPart) {
       render();
       status.textContent = "Ready";
     }
   });
+
+  function moveDragged(dx, dy) {
+    for (const d of dragParts) { d.part.x = d.x + dx; d.part.y = d.y + dy; }
+    for (const { wire, path } of dragWires) wire.path = shiftPath(path, dx, dy);
+  }
 
   canvas.addEventListener("wheel", e => {
     e.preventDefault();
@@ -1216,12 +2388,32 @@ window.addEventListener("load", () => {
     }
     if (boxSelect) {
       boxSelect = null;
-      status.textContent = selectedParts.length ? `Selected ${selectedParts.length} parts` : "Ready";
+      const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+      status.textContent = selectedParts.length || selectedWires.length
+        ? `Selected ${count(selectedParts.length, "part")} and ${count(selectedWires.length, "wire")}` : "Ready";
       render();
     }
-    if (held && dragHistorySnapshot) history.push(dragHistorySnapshot);
-    if (draggedWire) status.textContent = "Wire moved";
-    held = null; dragHistorySnapshot = null; dragStarts.clear(); dragWireOverrides.clear(); draggedWire = null;
+    const dropped = held && dragMoved;
+    // Dropped back where it started: nothing to undo.
+    if (dropped && held.x === dragStarts.get(held.id)?.[0] && held.y === dragStarts.get(held.id)?.[1]) dragMoved = false;
+    if (held && dragMoved && dragHistorySnapshot) history.push(dragHistorySnapshot);
+    if (wirePress && !e.shiftKey && selectedWires.length > wirePress.stack.length) {
+      selectedWires = wirePress.stack;
+      render();
+    }
+    wirePress = null;
+    if (draggedWire) {
+      for (const { wire } of draggedWire.items) {
+        if (!wire.path) continue;
+        refreshRoutes();
+        const points = simplify(routeWire(wire));
+        wire.path = points.length > 2 ? toPath(points) : null;
+      }
+      status.textContent = "Wires moved - double-click one to auto-route it again";
+      render();
+    }
+    held = null; dragHistorySnapshot = null; dragStarts.clear(); dragWires = []; draggedWire = null;
+    if (dropped) render();
   });
 
   window.addEventListener("resize", resize);
@@ -1231,19 +2423,88 @@ window.addEventListener("load", () => {
     if (playMode) return;
     const [x, y] = getPosition(e);
     const part = placed.findLast(p => contains(p, x, y));
-    if (!part) return;
+    if (!part) {
+      const segment = findWireSegment(x, y);
+      if (segment && selectedWires.includes(segment.wire)) deleteParts(selectedParts, selectedWires);
+      else if (segment) deleteParts([], stackAt(x, y, segment));
+      return;
+    }
     const targets = selectedParts.includes(part) && selectedParts.length > 1 ? selectedParts : [part];
-    deleteParts(targets);
+    deleteParts(targets, selectedParts.includes(part) ? selectedWires : []);
   });
 
+  async function saveBoard() {
+    try {
+      const blob = await window.SaveLoad.encode(snapshotBoard(), camera);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = "circuit.lgate";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      status.textContent = "Saved circuit.lgate";
+    } catch (error) {
+      console.error(error);
+      status.textContent = `Save failed: ${error.message}`;
+    }
+  }
+
+  async function loadBoard(file) {
+    try {
+      const loaded = await window.SaveLoad.decode(file);
+      closeValueBox();
+      endTool();
+      pushHistory(); // Ctrl+Z brings the old board back
+      restoreBoard(loaded.board);
+      Object.assign(camera, loaded.camera);
+      selectedPart = null; selectedParts = []; selectedWires = [];
+      hoverPart = null; pendingOutput = null; held = null;
+      render();
+      status.textContent = `Loaded ${file.name}`;
+    } catch (error) {
+      console.error(error);
+      status.textContent = `Could not load ${file.name}: ${error.message}`;
+    }
+  }
+
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = ".lgate,.json";
+  fileInput.hidden = true;
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files[0]) loadBoard(fileInput.files[0]);
+    fileInput.value = ""; // lets the same file be picked again
+  });
+  document.body.appendChild(fileInput);
+
+  function addTopButton(label, title, right, action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = title;
+    button.style.cssText = `position:fixed;z-index:4;right:${right}px;top:12px;min-width:82px;height:38px;border:1px solid #4a4a4a;border-radius:8px;background:#151515;color:#ddd;font:700 12px system-ui,sans-serif;letter-spacing:.06em;cursor:pointer;`;
+    button.addEventListener("click", () => { button.blur(); action(); });
+    document.body.appendChild(button);
+  }
+
+  addTopButton("SAVE", "Download the circuit (Ctrl+S)", 288, saveBoard);
+  addTopButton("LOAD", "Open a saved circuit (Ctrl+O)", 196, () => fileInput.click());
+
   window.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && ["s", "o"].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+      if (e.key.toLowerCase() === "s") saveBoard();
+      else fileInput.click();
+      return;
+    }
     if (!playMode && (e.key === "Delete" || e.key === "Backspace")) {
       const tag = document.activeElement?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const targets = selectedParts.length ? selectedParts : (hoverPart || selectedPart ? [hoverPart || selectedPart] : []);
-      if (targets.length) {
+      // With wires selected, only delete parts that are selected, not hovered.
+      const parts = selectedWires.length ? selectedParts : targets;
+      if (parts.length || selectedWires.length) {
         e.preventDefault();
-        deleteParts(targets);
+        deleteParts(parts, selectedWires);
       }
       return;
     }
@@ -1259,7 +2520,7 @@ window.addEventListener("load", () => {
               fromIndex: targets.findIndex(part => part.id === wire.from.part.id),
               toIndex: targets.findIndex(part => part.id === wire.to.part.id),
               fromPin: wire.from.pin, toPin: wire.to.pin,
-              overrides: (wire.overrides || []).map(o => ({ ...o }))
+              path: toPath(routeWire(wire))
             }))
         };
         status.textContent = `Copied ${targets.length} part${targets.length === 1 ? "" : "s"}`;
@@ -1268,21 +2529,46 @@ window.addEventListener("load", () => {
     }
     if (!playMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
       if (clipboard) {
-        pushHistory();
-        const copies = clipboard.parts.map(part => clonePart(part, UNIT * 2, UNIT * 2));
-        for (const candidate of copies) {
-          let ring = 1, collision = placed.some(part => overlap(candidate, part));
-          while (collision && ring < 12) { candidate.x += UNIT; candidate.y += UNIT; collision = placed.some(part => overlap(candidate, part)); ring++; }
-          placed.push(candidate);
-          if (candidate.def?.partKind === "key-button") window.KeyButton?.register(candidate);
+        const copies = clipboard.parts.map(part => clonePart(part));
+        const boxes = copies.map(bounds);
+        const left = Math.min(...boxes.map(b => b.x)), top = Math.min(...boxes.map(b => b.y));
+        // Aim at the mouse, then move the whole group together until it is clear.
+        const baseX = hoverPoint ? Math.round((hoverPoint[0] - left) / UNIT) * UNIT : UNIT * 2;
+        const baseY = hoverPoint ? Math.round((hoverPoint[1] - top) / UNIT) * UNIT : UNIT * 2;
+        const fits = (dx, dy) => copies.every(copy => {
+          const moved = { ...copy, x: copy.x + dx, y: copy.y + dy };
+          return placed.every(other => !overlap(moved, other));
+        });
+        let shiftX = baseX, shiftY = baseY;
+        search: for (let ring = 0; ring < 200; ring++) {
+          for (let i = -ring; i <= ring; i++) {
+            for (const [rx, ry] of [[ring, i], [i, ring], [-ring, i], [i, -ring]]) {
+              if (fits(baseX + rx * UNIT, baseY + ry * UNIT)) {
+                shiftX = baseX + rx * UNIT; shiftY = baseY + ry * UNIT;
+                break search;
+              }
+            }
+          }
         }
+        pushHistory();
+        for (const copy of copies) {
+          copy.x += shiftX; copy.y += shiftY;
+          placed.push(copy);
+          if (copy.def?.partKind === "key-button") window.KeyButton?.register(copy);
+        }
+        selectedWires = [];
+        const shift = p => ({ x: p.x + shiftX, y: p.y + shiftY });
         for (const ref of clipboard.wires) {
           const fromPart = copies[ref.fromIndex], toPart = copies[ref.toIndex];
           if (!fromPart || !toPart) continue;
           wires.push({
             from: { part: fromPart, pin: ref.fromPin, ...getPinPoint(fromPart, ref.fromPin, "output") },
             to: { part: toPart, pin: ref.toPin, ...getPinPoint(toPart, ref.toPin, "input") },
-            overrides: (ref.overrides || []).map(o => ({ ...o }))
+            path: {
+              points: ref.path.points.map(shift),
+              start: shift(ref.path.start),
+              end: shift(ref.path.end)
+            }
           });
         }
         selectedParts = copies; selectedPart = copies.at(-1) || null; hoverPart = null;
@@ -1293,17 +2579,37 @@ window.addEventListener("load", () => {
     if (!playMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
       if (history.length) {
         restoreBoard(history.pop());
-        selectedPart = null; selectedParts = []; hoverPart = null; pendingOutput = null;
+        selectedPart = null; selectedParts = []; selectedWires = []; hoverPart = null; pendingOutput = null;
         status.textContent = "Undo"; render();
       } else status.textContent = "Nothing to undo";
       e.preventDefault(); return;
+    }
+    if (e.key === "Escape" && (tool || replacing)) {
+      replacing = null;
+      endTool(); status.textContent = "Cancelled"; render();
+      return;
+    }
+    if (!playMode && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "i") {
+      e.preventDefault();
+      startReplace();
+      return;
+    }
+    if (!playMode && !e.ctrlKey && !e.metaKey && !e.altKey && ["b", "t"].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+      startTool(e.key.toLowerCase() === "b" ? "box" : "text");
+      return;
     }
     if (!playMode && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "e") {
       const part = hoverPart || selectedPart;
       if (part) { e.preventDefault(); editValue(part); }
       return;
     }
-    if (playMode || e.key.toLowerCase() !== "r") return;
+    if (playMode || e.ctrlKey || e.metaKey || e.altKey || e.key.toLowerCase() !== "r") return;
+    if (selectedParts.length > 1 || selectedPart?.kind === "box") {
+      e.preventDefault();
+      if (!held) rotateGroup(selectedParts);
+      return;
+    }
     const target = hoverPart || selectedPart;
     if (!target || !["gate", "button", "light", "longlight", "clock"].includes(target.kind)) { status.textContent = "Select a part first"; return; }
     e.preventDefault();
@@ -1325,7 +2631,10 @@ window.addEventListener("load", () => {
   const stepButton = document.getElementById("step-button");
   playButton.addEventListener("click", () => {
     closeValueBox();
+    endTool();
+    replacing = null;
     playMode = !playMode;
+    selectedWires = []; wirePress = null;
     held = null; pendingOutput = null; hoverPart = null; selectedPart = null; boxSelect = null;
     playButton.classList.toggle("playing", playMode);
     playButton.textContent = playMode ? "EDIT" : "PLAY";
@@ -1365,7 +2674,9 @@ window.addEventListener("load", () => {
       "d-flipflop.js",
       "key-button.js",
       "display.js",
-      "coder.js"
+      "coder.js",
+      "d-flipflop-sc.js",
+      "save-load.js"
     ];
 
     const failedGateFiles = [];
@@ -1417,9 +2728,12 @@ window.addEventListener("load", () => {
       "gate:NOT": "Inverter: outputs the opposite of its input.",
       "gate:NOT:var": "Buffer: passes the input signal through unchanged.",
       "gate:SR LATCH": "Memory latch with SET, RESET, and READ outputs.",
+      "box:null": "White outline. Press B, then click two opposite corners.",
+      "text:null": "Label. Press T, then click where it goes. Double-click to edit.",
       "longlight:null": "Bar light. Rotates in 45 degree steps (R); wire to its centre dot. Combine them to make displays.",
       "gate:HEX DISPLAY": "Shows 0-F from a 4-bit input (top pin 8, bottom pin 1).",
       "gate:7-SEG DISPLAY": "Seven-segment display with one input per segment, a to g.",
+      "gate:D FF SET/CLR": "D flip-flop with SET (top, forces Q on) and CLR (bottom, forces Q off). Both act instantly; CLR wins.",
       "gate:D FLIP-FLOP": "Edge-triggered memory: captures D on a rising CLK edge.",
       "gate:KEY BUTTON": "Toggle output with each press of an assigned keyboard key. Select it and press K to assign.",
       "gate:KEY BUTTON:var": "Output stays ON while the assigned keyboard key is held. Select it and press K to assign."
@@ -1429,7 +2743,7 @@ window.addEventListener("load", () => {
     infoBox.id = "part-info";
     infoBox.style.cssText =
       "margin-top:8px;padding:8px 10px;border:1px solid #333;background:#111;color:#ddd;font:11px/1.4 monospace;min-height:42px;";
-    infoBox.textContent = "Hover or select a part to see what it does.";
+    infoBox.textContent = "Hover or select a part to see what it does. Press I to replace selected parts.";
     menu.parentElement.appendChild(infoBox);
 
     let selectedDescription = infoBox.textContent;
@@ -1461,6 +2775,13 @@ window.addEventListener("load", () => {
         iconCtx.beginPath(); iconCtx.arc(16, 16, 12, 0, Math.PI * 2); iconCtx.fill(); iconCtx.stroke();
         iconCtx.fillStyle = kind === "button" ? "#555" : "#554b00";
         iconCtx.beginPath(); iconCtx.arc(16, 16, 7, 0, Math.PI * 2); iconCtx.fill();
+      } else if (kind === "box") {
+        iconCtx.strokeStyle = "#fff"; iconCtx.lineWidth = 2;
+        iconCtx.strokeRect(5, 8, 22, 16);
+      } else if (kind === "text") {
+        iconCtx.fillStyle = "#fff"; iconCtx.font = "bold 20px monospace";
+        iconCtx.textAlign = "center"; iconCtx.textBaseline = "middle";
+        iconCtx.fillText("T", 16, 16);
       } else if (kind === "longlight") {
         iconCtx.strokeStyle = "#ffe100"; iconCtx.lineWidth = 6; iconCtx.lineCap = "round";
         iconCtx.beginPath(); iconCtx.moveTo(5, 16); iconCtx.lineTo(27, 16); iconCtx.stroke();
@@ -1494,6 +2815,7 @@ window.addEventListener("load", () => {
       return el;
     };
 
+    addRow(getItem("Box (B)", "box", null), getItem("Text (T)", "text", null));
     addRow(getItem("Button", "button", null), getItem("Light", "light", null));
     addRow(getItem("Clock", "clock", null), getItem("Long Light", "longlight", null));
     if (Gates["HEX DISPLAY"]) addRow(getItem("4-BIT", "gate", "HEX DISPLAY"), getItem("7-SEG", "gate", "7-SEG DISPLAY"));
@@ -1502,7 +2824,7 @@ window.addEventListener("load", () => {
     if (Gates.XOR) addRow(getItem("XOR", "gate", "XOR"), Gates.XOR.variantName ? getItem(Gates.XOR.variantName, "gate", "XOR", true) : null);
     if (Gates.NOT) addRow(getItem("NOT", "gate", "NOT"), Gates.NOT.variantName ? getItem(Gates.NOT.variantName, "gate", "NOT", true) : null);
     if (Gates["SR LATCH"]) addRow(getItem("SR LATCH", "gate", "SR LATCH"), null);
-    if (Gates["D FLIP-FLOP"]) addRow(getItem("D FLIP-FLOP", "gate", "D FLIP-FLOP"), null);
+    if (Gates["D FLIP-FLOP"]) addRow(getItem("D FLIP-FLOP", "gate", "D FLIP-FLOP"), Gates["D FF SET/CLR"] ? getItem("D FF S/C", "gate", "D FF SET/CLR") : null);
     if (Gates.DECODER) addRow(getItem("DEC", "gate", "DECODER"), getItem("ENC", "gate", "ENCODER"));
     if (Gates["KEY BUTTON"]) {
       addRow(
@@ -1515,3 +2837,4 @@ window.addEventListener("load", () => {
   resize();
   loadGateFiles();
 });
+console.log("Logic gates build: grid snap drag v6");
