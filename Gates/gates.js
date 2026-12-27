@@ -1366,7 +1366,7 @@ window.addEventListener("load", () => {
     return groups.reverse();
   }
 
-  // A SEND connector feeds the RECEIVE connector directly to its right.
+  // A SEND connector feeds a RECEIVE connector when their joining faces touch.
   function shareLinks() {
     const senders = new Map();
     for (const part of placed) if (part.def === Gates["LINK SEND"]) senders.set(`${part.x},${part.y}`, part);
@@ -1393,42 +1393,37 @@ window.addEventListener("load", () => {
     return !!list && list.some(w => !!w.from.part.values?.[w.from.pin]);
   }
 
-  // One step of the circuit. Every gate reads what is lit on screen right now and
-  // they all change together, so a signal moves one gate per drawn frame.
-  function advance() {
-    const gates = combOrder.flat();
-    const next = new Map();
-    for (const part of gates) {
-      const inputs = {};
-      for (const pin in part.def.inputs) inputs[pin] = readInput(part, pin);
-      if (part.def.linkReceive) inputs.a = readInput(part, "a");
-      const before = part.values;
-      runGate(part, inputs);
-      next.set(part, part.values);
-      part.values = before; // nothing changes until every gate has been read
-    }
-    let changed = stepSequentialGates();
-    changed = applyOverrides() || changed;
-
+  // Each group is finished before anything it feeds is looked at, so a gate never
+  // sees one input updated and the other still old (which made false pulses).
+  function settleCombinational() {
     for (const group of combOrder) {
-      let moving = group.filter(part =>
-        Object.keys(part.def.outputs).some(pin => !!part.values[pin] !== !!next.get(part)[pin]));
-      const busy = moving.length ? (group[0].busy || 0) + 1 : 0;
-      group[0].busy = busy;
-      // A loop that never stops (a latch released evenly) is broken by moving one gate.
-      if (group.length > 1 && busy > group.length * 2 + 4) moving = moving.slice(0, 1);
-      else for (const part of group) if (!moving.includes(part)) part.values = next.get(part);
-      for (const part of moving) part.values = next.get(part);
-      if (moving.length) changed = true;
+      const members = new Set(group);
+      const queue = group.slice();
+      const queued = new Set(queue);
+      const limit = group.length * 12 + 100; // stops oscillating loops
+      for (let i = 0; i < queue.length && i < limit; i++) {
+        const part = queue[i];
+        queued.delete(part);
+        const inputs = {};
+        for (const pin in part.def.inputs) inputs[pin] = readInput(part, pin);
+        if (part.def.linkReceive) inputs.a = readInput(part, "a");
+        const previous = part.values;
+        runGate(part, inputs);
+        let changed = false;
+        for (const pin in part.def.outputs) if (!!previous[pin] !== !!part.values[pin]) changed = true;
+        if (!changed) continue;
+        // Gates outside this group run later anyway.
+        for (const next of combFanout.get(part)) {
+          if (members.has(next) && !queued.has(next)) { queued.add(next); queue.push(next); }
+        }
+      }
     }
-    return changed;
   }
 
   // SET/CLR style inputs: apply at once, repeating until the circuit settles.
   function applyOverrides() {
     const overridable = placed.filter(part => part.def?.applyOverride);
-    let any = false;
-    for (let pass = 0; pass < 1; pass++) {
+    for (let pass = 0; pass <= overridable.length * 2; pass++) {
       let changed = false;
       for (const part of overridable) {
         const inputs = Object.fromEntries(Object.keys(part.def.inputs).map(pin => [pin, readInput(part, pin)]));
@@ -1437,9 +1432,9 @@ window.addEventListener("load", () => {
         part.values.q = !!part.state.q;
         if (q !== !!part.state.q || clk !== !!part.state.prevClk) changed = true;
       }
-      any = changed;
+      if (!changed) break;
+      settleCombinational();
     }
-    return any;
   }
 
   // Returns true if any output changed, so whatever it feeds can be updated.
@@ -1502,9 +1497,6 @@ window.addEventListener("load", () => {
 
   function evaluate() {
     indexWires();
-    const lit = () => placed.map(p => Object.values(p.values || {}).map(Number).join("")).join();
-    const shown = lit();
-    let changed = advance();
     for (const part of placed) {
       if (part.kind === "button" || part.kind === "clock") part.values = { q: !!part.on };
       else if (part.kind === "light" || part.kind === "longlight") part.values = { a: false };
@@ -1519,6 +1511,15 @@ window.addEventListener("load", () => {
       Object.assign(wire.to, getPinPoint(wire.to.part, wire.to.pin, "input"));
     }
 
+    // Flip-flops and latches check their inputs too, so wire and button changes
+    // take effect at once. Repeat while one part's output is still changing another.
+    const limit = placed.length + 2;
+    for (let pass = 0; pass < limit; pass++) {
+      settleCombinational();
+      applyOverrides();
+      if (!stepSequentialGates()) break;
+    }
+
     for (const part of placed) {
       if (part.kind === "light" || part.kind === "longlight") {
         part.values = { a: readInput(part, "a") };
@@ -1531,8 +1532,6 @@ window.addEventListener("load", () => {
       }
     }
     linkTiles();
-    // Keep drawing until the signals have stopped moving.
-    if (changed || lit() !== shown) render();
   }
 
   window.setInterval(() => {
@@ -1553,6 +1552,9 @@ window.addEventListener("load", () => {
       }
     }
     if (toggled) {
+      evaluate();
+      stepSequentialGates();
+      evaluate();
       render();
     }
   }, 20);
@@ -2942,9 +2944,15 @@ window.addEventListener("load", () => {
     const clocks = placed.filter(part => part.kind === "clock");
     if (!clocks.length) { status.textContent = "No clocks to step"; return; }
     for (const clock of clocks) { clock.on = true; clock.lastToggle = performance.now(); }
+    evaluate();
+    stepSequentialGates();
+    evaluate();
     status.textContent = "Stepping clock"; render();
     window.setTimeout(() => {
       for (const clock of clocks) { clock.on = false; clock.lastToggle = performance.now(); }
+      evaluate();
+      stepSequentialGates();
+      evaluate();
       status.textContent = "Clock stepped"; render();
     }, 80);
   });
@@ -2996,7 +3004,7 @@ window.addEventListener("load", () => {
         getSelectedPart: () => selectedPart,
         onBeforeMutate: () => pushHistory(),
         onStatus: message => { status.textContent = message; },
-        onRender: () => render()
+        onRender: () => { evaluate(); render(); }
       });
       placed.forEach(part => {
         if (part.def?.partKind === "key-button") window.KeyButton.register(part);
