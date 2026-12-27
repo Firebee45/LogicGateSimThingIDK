@@ -1334,21 +1334,36 @@ window.addEventListener("load", () => {
 
     const gates = placed.filter(part => part.kind === "gate" && !isSequentialGate(part));
     combFanout = new Map(gates.map(part => [part, []]));
-    const waiting = new Map(gates.map(part => [part, 0]));
     for (const { from, to } of [...wires, ...virtual]) {
-      if (!combFanout.has(from.part) || !combFanout.has(to.part)) continue;
-      combFanout.get(from.part).push(to.part);
-      waiting.set(to.part, waiting.get(to.part) + 1);
+      if (combFanout.has(from.part) && combFanout.has(to.part)) combFanout.get(from.part).push(to.part);
     }
-    combOrder = gates.filter(part => !waiting.get(part));
-    for (let i = 0; i < combOrder.length; i++) {
-      for (const next of combFanout.get(combOrder[i])) {
-        waiting.set(next, waiting.get(next) - 1);
-        if (!waiting.get(next)) combOrder.push(next);
+    combOrder = groupLoops(gates);
+  }
+
+  // Splits the gates into groups (a feedback loop is one group, any other gate is
+  // alone), ordered so that each group comes after everything that feeds it.
+  function groupLoops(gates) {
+    const number = new Map(), low = new Map(), stack = [], open = new Set(), groups = [];
+    const visit = part => {
+      number.set(part, number.size);
+      low.set(part, number.get(part));
+      stack.push(part);
+      open.add(part);
+      for (const next of combFanout.get(part)) {
+        if (!number.has(next)) {
+          visit(next);
+          low.set(part, Math.min(low.get(part), low.get(next)));
+        } else if (open.has(next)) {
+          low.set(part, Math.min(low.get(part), number.get(next)));
+        }
       }
-    }
-    // Gates in feedback loops go last.
-    for (const part of gates) if (waiting.get(part)) combOrder.push(part);
+      if (low.get(part) !== number.get(part)) return;
+      const group = stack.splice(stack.lastIndexOf(part));
+      for (const member of group) open.delete(member);
+      groups.push(group);
+    };
+    for (const part of gates) if (!number.has(part)) visit(part);
+    return groups.reverse();
   }
 
   // A SEND connector feeds the RECEIVE connector directly to its right.
@@ -1358,11 +1373,13 @@ window.addEventListener("load", () => {
     const virtual = [];
     for (const part of placed) {
       if (!part.def?.linkReceive) continue;
-      // The pair turns together: the receiver sits on the side the sender faces.
-      const turn = (part.rotation || 0) % 4;
-      const [dx, dy] = [[32, 0], [0, 32], [-32, 0], [0, -32]][turn];
-      const found = senders.get(`${part.x - dx},${part.y - dy}`);
-      const sender = found && (found.rotation || 0) % 4 === turn ? found : null;
+      // Directions: 0 right, 1 down, 2 left, 3 up. SEND's joining face starts on
+      // the right and RECEIVE's on the left; flipping and turning move them.
+      const face = (end, start) => ((end.flip ? (6 - start) % 4 : start) + (end.rotation || 0)) % 4;
+      const toSender = face(part, 2);
+      const [dx, dy] = [[32, 0], [0, 32], [-32, 0], [0, -32]][toSender];
+      const found = senders.get(`${part.x + dx},${part.y + dy}`);
+      const sender = found && face(found, 0) === (toSender + 2) % 4 ? found : null;
       const shared = sender && inputWires.get(sender.id)?.get("a");
       if (!shared) continue;
       inputWires.set(part.id, new Map([["a", shared]]));
@@ -1376,32 +1393,42 @@ window.addEventListener("load", () => {
     return !!list && list.some(w => !!w.from.part.values?.[w.from.pin]);
   }
 
-  // Only re-runs a gate when one of its sources changes.
-  function settleCombinational() {
-    const queue = combOrder.slice();
-    const queued = new Set(queue);
-    const limit = queue.length * 12 + 100; // stops oscillating loops
-    for (let i = 0; i < queue.length && i < limit; i++) {
-      const part = queue[i];
-      queued.delete(part);
+  // One step of the circuit. Every gate reads what is lit on screen right now and
+  // they all change together, so a signal moves one gate per drawn frame.
+  function advance() {
+    const gates = combOrder.flat();
+    const next = new Map();
+    for (const part of gates) {
       const inputs = {};
       for (const pin in part.def.inputs) inputs[pin] = readInput(part, pin);
       if (part.def.linkReceive) inputs.a = readInput(part, "a");
-      const previous = part.values;
+      const before = part.values;
       runGate(part, inputs);
-      let changed = false;
-      for (const pin in part.def.outputs) if (!!previous[pin] !== !!part.values[pin]) changed = true;
-      if (!changed) continue;
-      for (const next of combFanout.get(part)) {
-        if (!queued.has(next)) { queued.add(next); queue.push(next); }
-      }
+      next.set(part, part.values);
+      part.values = before; // nothing changes until every gate has been read
     }
+    let changed = stepSequentialGates();
+    changed = applyOverrides() || changed;
+
+    for (const group of combOrder) {
+      let moving = group.filter(part =>
+        Object.keys(part.def.outputs).some(pin => !!part.values[pin] !== !!next.get(part)[pin]));
+      const busy = moving.length ? (group[0].busy || 0) + 1 : 0;
+      group[0].busy = busy;
+      // A loop that never stops (a latch released evenly) is broken by moving one gate.
+      if (group.length > 1 && busy > group.length * 2 + 4) moving = moving.slice(0, 1);
+      else for (const part of group) if (!moving.includes(part)) part.values = next.get(part);
+      for (const part of moving) part.values = next.get(part);
+      if (moving.length) changed = true;
+    }
+    return changed;
   }
 
   // SET/CLR style inputs: apply at once, repeating until the circuit settles.
   function applyOverrides() {
     const overridable = placed.filter(part => part.def?.applyOverride);
-    for (let pass = 0; pass <= overridable.length * 2; pass++) {
+    let any = false;
+    for (let pass = 0; pass < 1; pass++) {
       let changed = false;
       for (const part of overridable) {
         const inputs = Object.fromEntries(Object.keys(part.def.inputs).map(pin => [pin, readInput(part, pin)]));
@@ -1410,18 +1437,23 @@ window.addEventListener("load", () => {
         part.values.q = !!part.state.q;
         if (q !== !!part.state.q || clk !== !!part.state.prevClk) changed = true;
       }
-      if (!changed) break;
-      settleCombinational();
+      any = changed;
     }
+    return any;
   }
 
+  // Returns true if any output changed, so whatever it feeds can be updated.
   function stepSequentialGates() {
-    for (const part of placed) {
-      if (part.kind !== "gate" || !isSequentialGate(part)) continue;
-      const inputs = Object.fromEntries(
+    // Read every input before changing any part, so placement order doesn't matter.
+    const sampled = placed
+      .filter(part => part.kind === "gate" && isSequentialGate(part))
+      .map(part => [part, Object.fromEntries(
         Object.keys(part.def.inputs).map(pin => [pin, readInput(part, pin)])
-      );
+      )]);
+    let changed = false;
+    for (const [part, inputs] of sampled) {
       if (part.state.q === undefined) part.state.q = false;
+      const before = Object.keys(part.def.outputs).map(pin => !!part.values[pin]).join();
 
       if (part.name === "D FLIP-FLOP") {
         const clk = !!inputs.clk;
@@ -1437,7 +1469,9 @@ window.addEventListener("load", () => {
         part.values = { ...inputs, ...out };
         if ("q" in out) part.state.q = !!out.q;
       }
+      if (before !== Object.keys(part.def.outputs).map(pin => !!part.values[pin]).join()) changed = true;
     }
+    return changed;
   }
 
   // Join touching LED tiles of the same colour and share their signal.
@@ -1468,6 +1502,9 @@ window.addEventListener("load", () => {
 
   function evaluate() {
     indexWires();
+    const lit = () => placed.map(p => Object.values(p.values || {}).map(Number).join("")).join();
+    const shown = lit();
+    let changed = advance();
     for (const part of placed) {
       if (part.kind === "button" || part.kind === "clock") part.values = { q: !!part.on };
       else if (part.kind === "light" || part.kind === "longlight") part.values = { a: false };
@@ -1482,9 +1519,6 @@ window.addEventListener("load", () => {
       Object.assign(wire.to, getPinPoint(wire.to.part, wire.to.pin, "input"));
     }
 
-    settleCombinational();
-    applyOverrides();
-
     for (const part of placed) {
       if (part.kind === "light" || part.kind === "longlight") {
         part.values = { a: readInput(part, "a") };
@@ -1497,6 +1531,8 @@ window.addEventListener("load", () => {
       }
     }
     linkTiles();
+    // Keep drawing until the signals have stopped moving.
+    if (changed || lit() !== shown) render();
   }
 
   window.setInterval(() => {
@@ -1517,9 +1553,6 @@ window.addEventListener("load", () => {
       }
     }
     if (toggled) {
-      evaluate();
-      stepSequentialGates();
-      evaluate();
       render();
     }
   }, 20);
@@ -2909,15 +2942,9 @@ window.addEventListener("load", () => {
     const clocks = placed.filter(part => part.kind === "clock");
     if (!clocks.length) { status.textContent = "No clocks to step"; return; }
     for (const clock of clocks) { clock.on = true; clock.lastToggle = performance.now(); }
-    evaluate();
-    stepSequentialGates();
-    evaluate();
     status.textContent = "Stepping clock"; render();
     window.setTimeout(() => {
       for (const clock of clocks) { clock.on = false; clock.lastToggle = performance.now(); }
-      evaluate();
-      stepSequentialGates();
-      evaluate();
       status.textContent = "Clock stepped"; render();
     }, 80);
   });
@@ -2969,7 +2996,7 @@ window.addEventListener("load", () => {
         getSelectedPart: () => selectedPart,
         onBeforeMutate: () => pushHistory(),
         onStatus: message => { status.textContent = message; },
-        onRender: () => { evaluate(); render(); }
+        onRender: () => render()
       });
       placed.forEach(part => {
         if (part.def?.partKind === "key-button") window.KeyButton.register(part);

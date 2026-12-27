@@ -1,7 +1,7 @@
 // One-way wire connectors for modules. Each has a single pin and a single joining side.
-// Put SEND directly to the left of RECEIVE and the signal goes across.
+// Put their joining faces together and the signal goes across. Both can be turned and flipped.
 (function () {
-  const base = { tile: true, upright: true, width: 32, height: 32, pinRadius: 6 };
+  const base = { tile: true, width: 32, height: 32, pinRadius: 6 };
 
   function end(ctx, on, pinX, barX) {
     ctx.shadowBlur = 0;
