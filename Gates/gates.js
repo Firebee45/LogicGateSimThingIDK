@@ -555,7 +555,8 @@ window.addEventListener("load", () => {
   function overlap(a, b) {
     if (isNote(a) || isNote(b)) return false;
     // LED tiles are meant to touch, so they only collide when they really overlap.
-    if (a.def?.tile && b.def?.tile) return Math.abs(a.x - b.x) < a.def.width && Math.abs(a.y - b.y) < a.def.height;
+    if (a.def?.tile && b.def?.tile) return a.x < b.x + b.def.width && b.x < a.x + a.def.width &&
+      a.y < b.y + b.def.height && b.y < a.y + a.def.height;
     // Long lights may touch and cross so they can form digits and shapes.
     if (a.kind === "longlight" && b.kind === "longlight") {
       return a.x === b.x && a.y === b.y && (a.rotation || 0) % 4 === (b.rotation || 0) % 4;
@@ -1329,10 +1330,12 @@ window.addEventListener("load", () => {
       pins.get(wire.to.pin).push(wire);
     }
 
+    const virtual = shareLinks();
+
     const gates = placed.filter(part => part.kind === "gate" && !isSequentialGate(part));
     combFanout = new Map(gates.map(part => [part, []]));
     const waiting = new Map(gates.map(part => [part, 0]));
-    for (const { from, to } of wires) {
+    for (const { from, to } of [...wires, ...virtual]) {
       if (!combFanout.has(from.part) || !combFanout.has(to.part)) continue;
       combFanout.get(from.part).push(to.part);
       waiting.set(to.part, waiting.get(to.part) + 1);
@@ -1346,6 +1349,26 @@ window.addEventListener("load", () => {
     }
     // Gates in feedback loops go last.
     for (const part of gates) if (waiting.get(part)) combOrder.push(part);
+  }
+
+  // A SEND connector feeds the RECEIVE connector directly to its right.
+  function shareLinks() {
+    const senders = new Map();
+    for (const part of placed) if (part.def === Gates["LINK SEND"]) senders.set(`${part.x},${part.y}`, part);
+    const virtual = [];
+    for (const part of placed) {
+      if (!part.def?.linkReceive) continue;
+      // The pair turns together: the receiver sits on the side the sender faces.
+      const turn = (part.rotation || 0) % 4;
+      const [dx, dy] = [[32, 0], [0, 32], [-32, 0], [0, -32]][turn];
+      const found = senders.get(`${part.x - dx},${part.y - dy}`);
+      const sender = found && (found.rotation || 0) % 4 === turn ? found : null;
+      const shared = sender && inputWires.get(sender.id)?.get("a");
+      if (!shared) continue;
+      inputWires.set(part.id, new Map([["a", shared]]));
+      for (const wire of shared) virtual.push({ from: wire.from, to: { part, pin: "a" } });
+    }
+    return virtual;
   }
 
   function readInput(part, pin) {
@@ -1363,6 +1386,7 @@ window.addEventListener("load", () => {
       queued.delete(part);
       const inputs = {};
       for (const pin in part.def.inputs) inputs[pin] = readInput(part, pin);
+      if (part.def.linkReceive) inputs.a = readInput(part, "a");
       const previous = part.values;
       runGate(part, inputs);
       let changed = false;
@@ -2914,6 +2938,7 @@ window.addEventListener("load", () => {
       "d-flipflop-sc.js",
       "delay.js",
       "led.js",
+      "link.js",
       "save-load.js"
     ];
 
@@ -3068,6 +3093,7 @@ window.addEventListener("load", () => {
       addRow(getItem("WHITE LED", "gate", "LED WHITE"), getItem("RED LED", "gate", "LED RED"));
       addRow(getItem("GREEN LED", "gate", "LED GREEN"), getItem("BLUE LED", "gate", "LED BLUE"));
     }
+    if (Gates["LINK SEND"]) addRow(getItem("SEND", "gate", "LINK SEND"), getItem("RECEIVE", "gate", "LINK RECEIVE"));
     if (Gates.DECODER) addRow(getItem("DEC", "gate", "DECODER"), getItem("ENC", "gate", "ENCODER"));
     if (Gates["KEY BUTTON"]) {
       addRow(
