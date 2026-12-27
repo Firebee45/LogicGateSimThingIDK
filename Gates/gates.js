@@ -55,9 +55,12 @@ function drawGate(ctx, gate, x, y, size) {
     ctx.scale(fit, fit);
     ctx.translate(def.width / 2, def.height / 2);
     ctx.rotate(((gate.rotation || 0) * Math.PI) / 2);
+    if (gate.flip && !def.upright) { ctx.scale(-1, 1); keepTextReadable(ctx); }
     ctx.translate(-def.width / 2, -def.height / 2);
-    def.draw(ctx, values);
+    def.draw(ctx, values, gate.state);
+    delete ctx.fillText; delete ctx.strokeText;
     for (const [pin, [px, py]] of Object.entries({ ...def.inputs, ...def.outputs })) {
+      if (def.tile && window.hideTilePins) continue; // no dots on tiles while playing
       ctx.fillStyle = ctx.shadowColor = values[pin] ? "#fff" : "#555";
       ctx.shadowBlur = values[pin] ? 8 : 0;
       ctx.beginPath();
@@ -71,9 +74,10 @@ function drawGate(ctx, gate, x, y, size) {
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(s, s);
-  if (gate.rotation) {
+  if (gate.rotation || gate.flip) {
     ctx.translate(8, 8);
-    ctx.rotate((gate.rotation * Math.PI) / 2);
+    ctx.rotate(((gate.rotation || 0) * Math.PI) / 2);
+    if (gate.flip) ctx.scale(-1, 1);
     ctx.translate(-8, -8);
   }
   ctx.lineCap = ctx.lineJoin = "round";
@@ -119,6 +123,23 @@ function drawGate(ctx, gate, x, y, size) {
   ctx.restore();
 }
 
+// Inside a mirrored drawing, mirror each piece of text back so it reads normally.
+// ctx.restore() in drawGate does not undo these overrides, so they are removed by hand.
+function keepTextReadable(ctx) {
+  for (const name of ["fillText", "strokeText"]) {
+    const original = Object.getPrototypeOf(ctx)[name];
+    ctx[name] = (text, x, y, ...rest) => {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.scale(-1, 1);
+      const swap = { left: "right", right: "left", start: "end", end: "start" };
+      ctx.textAlign = swap[ctx.textAlign] || ctx.textAlign;
+      original.call(ctx, text, 0, 0, ...rest);
+      ctx.restore();
+    };
+  }
+}
+
 const SIZE = 64;
 const UNIT = 32;
 
@@ -132,6 +153,12 @@ function rotatePoint(cx, cy, px, py, turns) {
   if (turns % 4 === 2) return [cx - dx, cy - dy];
   if (turns % 4 === 3) return [cx + dy, cy - dx];
   return [px, py];
+}
+
+// Where a point on a part ends up after its flip and rotation.
+function placePoint(part, cx, cy, px, py) {
+  if (part.flip && !part.def?.upright) px = 2 * cx - px;
+  return rotatePoint(cx, cy, px, py, part.rotation || 0);
 }
 
 const BAR_HALF = 30;
@@ -164,6 +191,7 @@ window.addEventListener("load", () => {
   let held = null;
   let dragOffset = [0, 0];
   let pendingOutput = null;
+  let lastWireClick = null;
   let hoverPoint = null;
   let hoverPart = null;
   let hoveredPart = null;
@@ -293,26 +321,26 @@ window.addEventListener("load", () => {
       return {
         id: crypto.randomUUID(), kind: "gate", name: part.name, def: part.def,
         state: { ...part.state }, values: { ...part.values },
-        invert: part.invert, key: part.key, rotation: part.rotation || 0,
+        invert: part.invert, key: part.key, rotation: part.rotation || 0, flip: !!part.flip,
         x: part.x + offsetX, y: part.y + offsetY
       };
     }
     if (part.kind === "clock") {
       return {
         id: crypto.randomUUID(), kind: "clock", on: false, hz: part.hz,
-        rotation: part.rotation || 0, lastToggle: performance.now(),
+        rotation: part.rotation || 0, flip: !!part.flip, lastToggle: performance.now(),
         x: part.x + offsetX, y: part.y + offsetY, values: { q: false }
       };
     }
     if (part.kind === "button") {
       return {
         id: crypto.randomUUID(), kind: "button", on: false,
-        rotation: part.rotation || 0, x: part.x + offsetX, y: part.y + offsetY,
+        rotation: part.rotation || 0, flip: !!part.flip, x: part.x + offsetX, y: part.y + offsetY,
         values: { q: false }
       };
     }
     return {
-      id: crypto.randomUUID(), kind: part.kind, rotation: part.rotation || 0,
+      id: crypto.randomUUID(), kind: part.kind, rotation: part.rotation || 0, flip: !!part.flip,
       x: part.x + offsetX, y: part.y + offsetY, values: { a: false }
     };
   }
@@ -323,7 +351,7 @@ window.addEventListener("load", () => {
         id: part.id, kind: part.kind, name: part.name, def: part.def,
         state: { ...part.state }, values: { ...part.values },
         invert: !!part.invert, key: part.key, on: !!part.on, hz: part.hz,
-        rotation: part.rotation || 0, lastToggle: part.lastToggle,
+        rotation: part.rotation || 0, flip: !!part.flip, lastToggle: part.lastToggle,
         x: part.x, y: part.y, w: part.w, h: part.h, text: part.text
       })),
       wires: wires.map(wire => ({
@@ -345,20 +373,20 @@ window.addEventListener("load", () => {
       if (part.kind === "gate") placed.push({
         id: part.id, kind: "gate", name: part.name, def: part.def,
         state: { ...part.state }, values: { ...part.values },
-        invert: part.invert, key: part.key, rotation: part.rotation || 0, x: part.x, y: part.y
+        invert: part.invert, key: part.key, rotation: part.rotation || 0, flip: !!part.flip, x: part.x, y: part.y
       });
       if (part.kind === "clock") placed.push({
         id: part.id, kind: "clock", on: !!part.on, hz: part.hz,
-        rotation: part.rotation || 0, lastToggle: part.lastToggle,
+        rotation: part.rotation || 0, flip: !!part.flip, lastToggle: part.lastToggle,
         x: part.x, y: part.y, values: { ...part.values }
       });
       if (part.kind === "button") placed.push({
         id: part.id, kind: "button", on: !!part.on,
-        rotation: part.rotation || 0, x: part.x, y: part.y,
+        rotation: part.rotation || 0, flip: !!part.flip, x: part.x, y: part.y,
         values: { ...part.values }
       });
       if (part.kind === "light" || part.kind === "longlight") placed.push({
-        id: part.id, kind: part.kind, rotation: part.rotation || 0,
+        id: part.id, kind: part.kind, rotation: part.rotation || 0, flip: !!part.flip,
         x: part.x, y: part.y, values: { ...part.values }
       });
     }
@@ -476,7 +504,7 @@ window.addEventListener("load", () => {
     g.translate(-left, -top);
     g.fillStyle = "#f00";
     if (part.kind === "gate") {
-      drawGate(g, { def: part.def, values: {}, rotation: part.rotation, invert: part.invert }, part.x, part.y, SIZE);
+      drawGate(g, { def: part.def, values: {}, rotation: part.rotation, flip: part.flip, invert: part.invert }, part.x, part.y, SIZE);
     } else if (part.kind === "longlight") {
       g.translate(part.x, part.y);
       g.rotate(((part.rotation || 0) * Math.PI) / 4);
@@ -506,7 +534,7 @@ window.addEventListener("load", () => {
       if (!maskCache.has(part.def)) maskCache.set(part.def, new Map());
       cache = maskCache.get(part.def);
     }
-    const key = `${part.kind}:${part.rotation || 0}:${!!part.invert}`;
+    const key = `${part.kind}:${part.rotation || 0}:${!!part.flip}:${!!part.invert}`;
     if (!cache.has(key)) cache.set(key, buildMask(part));
     return cache.get(key);
   }
@@ -526,6 +554,8 @@ window.addEventListener("load", () => {
 
   function overlap(a, b) {
     if (isNote(a) || isNote(b)) return false;
+    // LED tiles are meant to touch, so they only collide when they really overlap.
+    if (a.def?.tile && b.def?.tile) return Math.abs(a.x - b.x) < a.def.width && Math.abs(a.y - b.y) < a.def.height;
     // Long lights may touch and cross so they can form digits and shapes.
     if (a.kind === "longlight" && b.kind === "longlight") {
       return a.x === b.x && a.y === b.y && (a.rotation || 0) % 4 === (b.rotation || 0) % 4;
@@ -556,7 +586,7 @@ window.addEventListener("load", () => {
   let collisionKey = "", collisions = new Set();
 
   function collidingParts() {
-    const key = placed.map(p => `${p.id},${p.x},${p.y},${p.rotation || 0},${p.def?.bits || 0},${!!p.invert}`).join(";");
+    const key = placed.map(p => `${p.id},${p.x},${p.y},${p.rotation || 0},${!!p.flip},${p.def?.bits || 0},${!!p.invert}`).join(";");
     if (key === collisionKey) return collisions;
     collisionKey = key;
     collisions = new Set();
@@ -575,7 +605,7 @@ window.addEventListener("load", () => {
   // Remembers the pivot so that four turns land exactly where they started.
   let lastTurn = null;
 
-  const layoutKey = parts => JSON.stringify(parts.map(p => [p.id, p.x, p.y, p.rotation || 0]));
+  const layoutKey = parts => JSON.stringify(parts.map(p => [p.id, p.x, p.y, p.rotation || 0, !!p.flip]));
 
   function groupPivot(parts) {
     if (lastTurn?.key === layoutKey(parts)) return lastTurn.pivot;
@@ -647,23 +677,87 @@ window.addEventListener("load", () => {
       : `Rotated ${parts.length} part${parts.length === 1 ? "" : "s"}`;
   }
 
+  // ---- flip (H or V): mirror the selection as one piece, text stays readable ----
+  // axis "x" flips left to right, axis "y" flips top to bottom.
+  function flipGroup(targets, axis) {
+    const parts = targets.filter(part => placed.includes(part));
+    if (!parts.length) return;
+    const pivot = groupPivot(parts);
+    const mirror = p => axis === "x" ? { x: 2 * pivot.x - p.x, y: p.y } : { x: p.x, y: 2 * pivot.y - p.y };
+    pushHistory();
+    const drawn = new Map(wires.filter(w => w.path).map(w => [w, currentPath(w)]));
+
+    for (const part of parts) {
+      if (part.kind === "box") {
+        const c = mirror({ x: part.x + part.w / 2, y: part.y + part.h / 2 });
+        part.x = c.x - part.w / 2;
+        part.y = c.y - part.h / 2;
+        continue;
+      }
+      if (part.kind === "text") {
+        const half = bounds(part).w / 2;
+        const c = mirror({ x: part.x + half, y: part.y });
+        part.x = c.x - half;
+        part.y = c.y;
+        continue;
+      }
+      if (part.kind === "gate") {
+        const [cx, cy] = gateCentre(part);
+        const c = mirror({ x: cx, y: cy });
+        part.x += c.x - cx;
+        part.y += c.y - cy;
+        if (part.def.upright) continue; // displays move but are not mirrored
+      } else {
+        Object.assign(part, mirror(part));
+      }
+      // Mirroring reverses the rotation; top-to-bottom adds a half turn.
+      // Long lights (8 steps of 45 degrees) are symmetrical bars.
+      const r = part.rotation || 0;
+      if (part.kind === "longlight") part.rotation = (8 - r) % 8;
+      else part.rotation = ((axis === "x" ? 4 : 6) - r) % 4;
+      if (part.kind !== "longlight") part.flip = !part.flip;
+    }
+
+    const ids = new Set(parts.map(p => p.id));
+    const same = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < 0.5;
+    for (const wire of wires) {
+      const from = ids.has(wire.from.part.id), to = ids.has(wire.to.part.id);
+      if (!wire.path || (!from && !to)) continue;
+      const old = drawn.get(wire);
+      const path = { points: old.points.map(mirror), start: mirror(old.start), end: mirror(old.end) };
+      const fits = from && to &&
+        same(path.start, getPinPoint(wire.from.part, wire.from.pin, "output")) &&
+        same(path.end, getPinPoint(wire.to.part, wire.to.pin, "input"));
+      wire.path = fits ? path : null;
+    }
+
+    lastTurn = { key: layoutKey(parts), pivot };
+    pendingOutput = null;
+    hoverPart = null;
+    const hit = collidingParts();
+    render();
+    status.textContent = parts.some(p => hit.has(p))
+      ? "Flipped - red parts now overlap, move them or flip again"
+      : `Flipped ${parts.length} part${parts.length === 1 ? "" : "s"}`;
+  }
+
   function getPinPoint(part, pin, kind) {
     if (part.kind === "gate") {
       const rel = kind === "output" ? part.def.outputs[pin] : part.def.inputs[pin];
       if (!rel) return { x: part.x, y: part.y };
       let px = part.x + (rel[0] * SIZE) / 16;
       let py = part.y + (rel[1] * SIZE) / 16;
-      [px, py] = rotatePoint(...gateCentre(part), px, py, part.rotation || 0);
+      [px, py] = placePoint(part, ...gateCentre(part), px, py);
       return { x: px, y: py };
     }
     if (part.kind === "button" || part.kind === "clock") {
       let px = part.x + 24, py = part.y;
-      [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+      [px, py] = placePoint(part, part.x, part.y, px, py);
       return { x: px, y: py };
     }
     if (part.kind === "light") {
       let px = part.x - 24, py = part.y;
-      [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+      [px, py] = placePoint(part, part.x, part.y, px, py);
       return { x: px, y: py };
     }
     return { x: part.x, y: part.y };
@@ -678,21 +772,21 @@ window.addEventListener("load", () => {
         const radius = part.def.pinRadius || 12;
         for (const [pin, rel] of Object.entries(part.def.outputs)) {
           let px = part.x + (rel[0] * SIZE) / 16, py = part.y + (rel[1] * SIZE) / 16;
-          [px, py] = rotatePoint(...gateCentre(part), px, py, part.rotation || 0);
+          [px, py] = placePoint(part, ...gateCentre(part), px, py);
           if (Math.hypot(x - px, y - py) < radius) return { part, pin, kind: "output", x: px, y: py };
         }
         for (const [pin, rel] of Object.entries(part.def.inputs)) {
           let px = part.x + (rel[0] * SIZE) / 16, py = part.y + (rel[1] * SIZE) / 16;
-          [px, py] = rotatePoint(...gateCentre(part), px, py, part.rotation || 0);
+          [px, py] = placePoint(part, ...gateCentre(part), px, py);
           if (Math.hypot(x - px, y - py) < radius) return { part, pin, kind: "input", x: px, y: py };
         }
       } else if (part.kind === "button" || part.kind === "clock") {
         let px = part.x + 24, py = part.y;
-        [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+        [px, py] = placePoint(part, part.x, part.y, px, py);
         if (Math.hypot(x - px, y - py) < 12) return { part, pin: "q", kind: "output", x: px, y: py };
       } else if (part.kind === "light") {
         let px = part.x - 24, py = part.y;
-        [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+        [px, py] = placePoint(part, part.x, part.y, px, py);
         if (Math.hypot(x - px, y - py) < 12) return { part, pin: "a", kind: "input", x: px, y: py };
       }
     }
@@ -750,7 +844,8 @@ window.addEventListener("load", () => {
   function pinDir(part, pin, kind) {
     if (part.kind === "longlight") return null;
     const base = part.def?.pinDirs?.[pin] ?? (kind === "output" ? 0 : 2);
-    return (base + (part.rotation || 0)) % 4;
+    const mirrored = part.flip && !part.def?.upright ? (6 - base) % 4 : base; // swaps left and right
+    return (mirrored + (part.rotation || 0)) % 4;
   }
 
   function stubPoint(pin, dir) {
@@ -973,7 +1068,7 @@ window.addEventListener("load", () => {
     let removed = false;
     for (const part of placed) {
       if (part.kind === "longlight" || isNote(part)) continue;
-      const key = `${part.x},${part.y},${part.rotation || 0},${part.def?.bits || 0}`;
+      const key = `${part.x},${part.y},${part.rotation || 0},${!!part.flip},${part.def?.bits || 0}`;
       const before = partState.get(part);
       if (before?.key === key) nextState.set(part, before);
       else {
@@ -1147,6 +1242,64 @@ window.addEventListener("load", () => {
     return best;
   }
 
+  // ---- buses: link pins to an existing wire ----
+  const samePin = (a, b) => a.part.id === b.part.id && a.pin === b.pin;
+  const sinksOf = source => wires.filter(w => samePin(w.from, source)).map(w => w.to);
+  const linked = (from, to) => wires.some(w => samePin(w.from, from) && samePin(w.to, to));
+
+  // Click an output, then a wire: the output drives everything that wire's source drives.
+  function joinWire(output, segment, x, y) {
+    const target = segment.wire;
+    const sinks = sinksOf(target.from).filter(to => to.part.id !== output.part.id && !linked(output, to));
+    if (!sinks.length) return false;
+    const points = simplify(routeWire(target)).map(p => ({ x: p.x, y: p.y }));
+    const tap = closestOnPath(points, x, y);
+    pushHistory();
+    for (const to of new Set(sinks)) {
+      let path = null;
+      if (samePin(to, target.to)) {
+        const start = getPinPoint(output.part, output.pin, "output");
+        path = toPath([start, { x: tap.point.x, y: start.y }, tap.point, ...points.slice(tap.index + 1)]);
+      }
+      wires.push({ from: { ...output }, to: { ...to }, path });
+    }
+    return true;
+  }
+
+  // Click a wire, then an input: the input taps into the selected wire.
+  function tapWire(input, target, at) {
+    // Everything that drives all of this wire's inputs is part of the same bus.
+    const sinks = sinksOf(target.from);
+    const sources = wires.map(w => w.from).filter((from, i, all) =>
+      all.findIndex(other => samePin(other, from)) === i && sinks.every(to => linked(from, to)));
+    const added = sources.filter(from => from.part.id !== input.part.id && !linked(from, input));
+    if (!added.length) return false;
+    const points = simplify(routeWire(target)).map(p => ({ x: p.x, y: p.y }));
+    const tap = closestOnPath(points, at.x, at.y);
+    const end = getPinPoint(input.part, input.pin, "input");
+    pushHistory();
+    for (const from of added) {
+      const path = samePin(from, target.from)
+        ? toPath([...points.slice(0, tap.index + 1), tap.point, { x: tap.point.x, y: end.y }, end])
+        : null;
+      wires.push({ from: { ...from }, to: { ...input }, path });
+    }
+    return true;
+  }
+
+  function closestOnPath(points, x, y) {
+    let best = null;
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i], b = points[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+      const point = { x: a.x + dx * t, y: a.y + dy * t };
+      const distance = Math.hypot(x - point.x, y - point.y);
+      if (!best || distance < best.distance) best = { index: i, point, distance };
+    }
+    return best;
+  }
+
   // Every wire lying under the pointer along the same line as the one hit.
   function stackAt(x, y, hit) {
     return wires.filter(wire => {
@@ -1263,6 +1416,32 @@ window.addEventListener("load", () => {
     }
   }
 
+  // Join touching LED tiles of the same colour and share their signal.
+  function linkTiles() {
+    const tiles = new Map();
+    for (const part of placed) if (part.def?.tile) tiles.set(`${part.x},${part.y}`, part);
+    const sides = [[0, -1, 1], [1, 0, 2], [0, 1, 4], [-1, 0, 8]];
+    const seen = new Set();
+    for (const start of tiles.values()) {
+      if (seen.has(start)) continue;
+      seen.add(start);
+      const group = [start];
+      for (let i = 0; i < group.length; i++) {
+        const part = group[i];
+        let joined = 0;
+        for (const [dx, dy, bit] of sides) {
+          const next = tiles.get(`${part.x + dx * part.def.width},${part.y + dy * part.def.height}`);
+          if (!next || next.def !== part.def) continue;
+          joined |= bit;
+          if (!seen.has(next)) { seen.add(next); group.push(next); }
+        }
+        part.values.joined = joined;
+      }
+      const lit = group.some(part => !!part.values.a !== !!part.invert);
+      for (const part of group) part.values.lit = lit;
+    }
+  }
+
   function evaluate() {
     indexWires();
     for (const part of placed) {
@@ -1293,6 +1472,7 @@ window.addEventListener("load", () => {
         for (const pin of Object.keys(part.def.outputs)) part.values[pin] = !!part.state[pin];
       }
     }
+    linkTiles();
   }
 
   window.setInterval(() => {
@@ -1300,6 +1480,10 @@ window.addEventListener("load", () => {
     const now = performance.now();
     let toggled = false;
     for (const part of placed) {
+      if (part.def?.tick) {
+        if (part.def.tick(!!part.values.a, part.state, now)) toggled = true;
+        continue;
+      }
       if (part.kind !== "clock") continue;
       const period = 1000 / Math.max(0.1, part.hz);
       if (now - part.lastToggle >= period / 2) {
@@ -1491,9 +1675,12 @@ window.addEventListener("load", () => {
       spriteZoom = camera.zoom;
     }
     const { def } = part;
-    let look = `${part.rotation || 0}${part.invert ? "i" : ""}:`;
+    let look = `${part.rotation || 0}${part.flip ? "f" : ""}${part.invert ? "i" : ""}:`;
     for (const pin in def.inputs) look += part.values[pin] ? 1 : 0;
     for (const pin in def.outputs) look += part.values[pin] ? 1 : 0;
+    window.hideTilePins = playMode;
+    if (def.tile) look += `:${playMode}:${!!part.values.lit}:${part.values.joined || 0}`;
+    if (def.delay) look += `:${part.state.delay ?? ""}`;
     if (!sprites.has(def)) sprites.set(def, new Map());
     const size = Math.max(def.width || SIZE, def.height || SIZE) + PAD * 2;
     let sprite = sprites.get(def).get(look);
@@ -1517,7 +1704,7 @@ window.addEventListener("load", () => {
     ctx.shadowBlur = part.on ? 14 : 0; ctx.shadowColor = "#fff";
     ctx.beginPath(); ctx.arc(part.x, part.y, 12, 0, Math.PI * 2); ctx.fill();
     let px = part.x + 24, py = part.y;
-    [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+    [px, py] = placePoint(part, part.x, part.y, px, py);
     ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
   }
 
@@ -1529,7 +1716,7 @@ window.addEventListener("load", () => {
     ctx.shadowBlur = on ? 16 : 0; ctx.shadowColor = "#ffe100";
     ctx.beginPath(); ctx.arc(part.x, part.y, 12, 0, Math.PI * 2); ctx.fill();
     let px = part.x - 24, py = part.y;
-    [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+    [px, py] = placePoint(part, part.x, part.y, px, py);
     ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
   }
 
@@ -1566,7 +1753,7 @@ window.addEventListener("load", () => {
     ctx.arc(part.x, part.y, 10, -Math.PI / 2, -Math.PI / 2 + (part.on ? Math.PI : 0), false);
     ctx.stroke(); ctx.shadowBlur = 0;
     let px = part.x + 24, py = part.y;
-    [px, py] = rotatePoint(part.x, part.y, px, py, part.rotation || 0);
+    [px, py] = placePoint(part, part.x, part.y, px, py);
     ctx.fillStyle = part.on ? "#62b7ff" : "#35566f";
     ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = "#b8dfff"; ctx.font = "9px monospace"; ctx.textAlign = "center";
@@ -1583,15 +1770,17 @@ window.addEventListener("load", () => {
       if (part.name === "D FLIP-FLOP") Object.assign(labelNames, { d: "D", clk: "CLK", q: "READ" });
       for (const [pin, rel] of Object.entries(part.def.inputs)) {
         let px = part.x + (rel[0] * SIZE) / 16, py = part.y + (rel[1] * SIZE) / 16;
-        [px, py] = rotatePoint(...gateCentre(part), px, py, part.rotation || 0);
-        ctx.font = "bold 10px monospace"; ctx.textAlign = "right"; ctx.fillStyle = "#ddd";
-        ctx.fillText(labelNames[pin] || pin.toUpperCase(), px - 8, py + 4);
+        [px, py] = placePoint(part, ...gateCentre(part), px, py);
+        ctx.font = "bold 10px monospace"; const right = pinDir(part, pin, "input") === 0;
+        ctx.textAlign = right ? "left" : "right"; ctx.fillStyle = "#ddd";
+        ctx.fillText(labelNames[pin] || pin.toUpperCase(), px + (right ? 8 : -8), py + 4);
       }
       for (const [pin, rel] of Object.entries(part.def.outputs)) {
         let px = part.x + (rel[0] * SIZE) / 16, py = part.y + (rel[1] * SIZE) / 16;
-        [px, py] = rotatePoint(...gateCentre(part), px, py, part.rotation || 0);
-        ctx.font = "bold 10px monospace"; ctx.textAlign = "left"; ctx.fillStyle = "#ddd";
-        ctx.fillText(labelNames[pin] || pin.toUpperCase(), px + 8, py + 4);
+        [px, py] = placePoint(part, ...gateCentre(part), px, py);
+        ctx.font = "bold 10px monospace"; const right = pinDir(part, pin, "output") === 0;
+        ctx.textAlign = right ? "left" : "right"; ctx.fillStyle = "#ddd";
+        ctx.fillText(labelNames[pin] || pin.toUpperCase(), px + (right ? 8 : -8), py + 4);
       }
     }
     if (part.kind === "clock") {
@@ -1956,6 +2145,15 @@ window.addEventListener("load", () => {
         status.textContent = `Clock: ${hz} Hz`;
         render();
       });
+    } else if (part.def?.delay) {
+      const { min, max } = part.def.delay;
+      askNumber("Delay (seconds)", part.state.delay ?? 0.5, min, max, seconds => {
+        if (!placed.includes(part)) return;
+        pushHistory();
+        part.state.delay = seconds;
+        status.textContent = `Delay: ${seconds} s`;
+        render();
+      });
     } else if (part.def?.coder) {
       askNumber("Bits", part.def.bits, 1, 10, bits => setBits(part, Math.round(bits)));
     }
@@ -2045,6 +2243,7 @@ window.addEventListener("load", () => {
     const steps = old.kind === "longlight" ? 8 : 4;
     const turn = (old.rotation || 0) / steps;
     part.rotation = Math.round(turn * (kind === "longlight" ? 8 : 4)) % (kind === "longlight" ? 8 : 4);
+    part.flip = !!old.flip;
     // Keep the same centre.
     const before = bounds(old);
     const cx = before.x + before.w / 2, cy = before.y + before.h / 2;
@@ -2214,7 +2413,24 @@ window.addEventListener("load", () => {
     }
     const hit = findPartPoint(x, y);
     if (hit) {
-      if (hit.kind === "output") { pendingOutput = hit; status.textContent = "Select an input"; return; }
+      if (hit.kind === "output") {
+        // Encoders and decoders: a second output on the same part takes over the first one's wires.
+        const first = pendingOutput;
+        if (first && first.part.id === hit.part.id && first.pin !== hit.pin && hit.part.def?.coder
+            && wires.some(w => samePin(w.from, first))) {
+          pushHistory();
+          const moving = wires.filter(w => samePin(w.from, first));
+          for (const wire of moving) {
+            if (linked(hit, wire.to)) wires.splice(wires.indexOf(wire), 1);
+            else { wire.from = { ...hit }; wire.path = null; }
+          }
+          selectedWires = [];
+          pendingOutput = null;
+          status.textContent = `Moved ${moving.length} wire${moving.length === 1 ? "" : "s"}`;
+          render(); return;
+        }
+        pendingOutput = hit; status.textContent = "Select an input"; return;
+      }
       if (hit.kind === "input" && pendingOutput) {
         if (pendingOutput.part.id !== hit.part.id) {
           pushHistory();
@@ -2223,13 +2439,22 @@ window.addEventListener("load", () => {
         }
         pendingOutput = null; render(); return;
       }
+      if (hit.kind === "input" && selectedWires.length && lastWireClick && selectedWires.includes(lastWireClick.wire)) {
+        status.textContent = tapWire(hit, lastWireClick.wire, lastWireClick) ? "Tapped into wire" : "Already connected";
+        render(); return;
+      }
     }
     const clickedPart = placed.findLast(p => contains(p, x, y));
     const previousWires = selectedWires;
     if (!e.shiftKey) selectedWires = [];
     if (!clickedPart) {
       const wireSegment = findWireSegment(x, y);
+      if (wireSegment && pendingOutput) {
+        status.textContent = joinWire(pendingOutput, wireSegment, x, y) ? "Joined to wire" : "Already connected";
+        pendingOutput = null; render(); return;
+      }
       if (wireSegment) {
+        lastWireClick = { wire: wireSegment.wire, x, y };
         const stack = stackAt(x, y, wireSegment);
         const keep = previousWires.includes(wireSegment.wire);
         selectedWires = keep || e.shiftKey ? [...new Set([...previousWires, ...stack])] : stack;
@@ -2346,7 +2571,8 @@ window.addEventListener("load", () => {
     } else if (held) {
       const [originX, originY] = dragStarts.get(held.id) || [held.x, held.y];
       // Text on its own can sit anywhere; everything else snaps.
-      const step = dragParts.every(d => d.part.kind === "text") ? 1 : DRAG_STEP;
+      const step = dragParts.every(d => d.part.kind === "text") ? 1
+        : dragParts.some(d => d.part.def?.tile) ? UNIT : DRAG_STEP; // tiles stay on the grid so they join
       const dx = Math.round((x - dragOffset[0] - originX) / step) * step;
       const dy = Math.round((y - dragOffset[1] - originY) / step) * step;
       // Nothing to redraw until the next grid position.
@@ -2373,7 +2599,7 @@ window.addEventListener("load", () => {
     const [wx, wy] = screenToWorld(sx, sy);
 
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-    const nextZoom = Math.min(3, Math.max(0.25, camera.zoom * factor));
+    const nextZoom = Math.min(3, Math.max(0.05, camera.zoom * factor));
     camera.x = sx - wx * nextZoom;
     camera.y = sy - wy * nextZoom;
     camera.zoom = nextZoom;
@@ -2589,6 +2815,16 @@ window.addEventListener("load", () => {
       endTool(); status.textContent = "Cancelled"; render();
       return;
     }
+    if (!playMode && !e.ctrlKey && !e.metaKey && !e.altKey && ["h", "v"].includes(e.key.toLowerCase())) {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const targets = selectedParts.length ? selectedParts : [hoverPart || selectedPart].filter(Boolean);
+      if (targets.length && !held) {
+        e.preventDefault();
+        flipGroup(targets, e.key.toLowerCase() === "h" ? "x" : "y");
+      }
+      return;
+    }
     if (!playMode && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "i") {
       e.preventDefault();
       startReplace();
@@ -2676,6 +2912,8 @@ window.addEventListener("load", () => {
       "display.js",
       "coder.js",
       "d-flipflop-sc.js",
+      "delay.js",
+      "led.js",
       "save-load.js"
     ];
 
@@ -2825,6 +3063,11 @@ window.addEventListener("load", () => {
     if (Gates.NOT) addRow(getItem("NOT", "gate", "NOT"), Gates.NOT.variantName ? getItem(Gates.NOT.variantName, "gate", "NOT", true) : null);
     if (Gates["SR LATCH"]) addRow(getItem("SR LATCH", "gate", "SR LATCH"), null);
     if (Gates["D FLIP-FLOP"]) addRow(getItem("D FLIP-FLOP", "gate", "D FLIP-FLOP"), Gates["D FF SET/CLR"] ? getItem("D FF S/C", "gate", "D FF SET/CLR") : null);
+    if (Gates.DELAY) addRow(getItem("DELAY", "gate", "DELAY"), null);
+    if (Gates["LED WHITE"]) {
+      addRow(getItem("WHITE LED", "gate", "LED WHITE"), getItem("RED LED", "gate", "LED RED"));
+      addRow(getItem("GREEN LED", "gate", "LED GREEN"), getItem("BLUE LED", "gate", "LED BLUE"));
+    }
     if (Gates.DECODER) addRow(getItem("DEC", "gate", "DECODER"), getItem("ENC", "gate", "ENCODER"));
     if (Gates["KEY BUTTON"]) {
       addRow(

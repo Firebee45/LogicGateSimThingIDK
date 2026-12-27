@@ -30,6 +30,7 @@
       } else if (part.kind === "text") {
         extra.t = part.text;
       }
+      if (part.flip) extra.f = 1;
       return [KINDS.indexOf(part.kind), round(part.x), round(part.y), part.rotation || 0, extra];
     });
     const wires = board.wires.map(wire => {
@@ -54,7 +55,7 @@
       check(kind, "unknown part");
       const part = {
         id: crypto.randomUUID(), kind, x: num(x), y: num(y), rotation: num(rotation),
-        values: {}, state: {}
+        flip: !!extra?.f, values: {}, state: {}
       };
       if (kind === "gate") {
         const coder = extra.g === "DECODER" || extra.g === "ENCODER";
@@ -101,7 +102,7 @@
     });
 
     const [x = 0, y = 0, zoom = 1] = data.c || [];
-    return { board: { parts, wires }, camera: { x: num(x), y: num(y), zoom: Math.min(3, Math.max(0.25, num(zoom))) } };
+    return { board: { parts, wires }, camera: { x: num(x), y: num(y), zoom: Math.min(3, Math.max(0.05, num(zoom))) } };
   }
 
   async function encode(board, camera) {
