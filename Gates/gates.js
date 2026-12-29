@@ -283,9 +283,10 @@ window.addEventListener("load", () => {
     return screenToWorld(e.clientX - r.left, e.clientY - r.top);
   }
 
-  function drawGrid() {
+  function drawGrid(lineWidth = 1) {
+    const { width, height } = ctx.canvas;
     ctx.fillStyle = "#090909";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillRect(0, 0, width, height);
 
     const step = UNIT * camera.zoom;
     if (step < 6) return;
@@ -293,15 +294,15 @@ window.addEventListener("load", () => {
     const offsetY = ((camera.y % step) + step) % step;
 
     ctx.strokeStyle = "#171717";
-    ctx.lineWidth = 1;
+    ctx.lineWidth = lineWidth;
     ctx.beginPath();
-    for (let x = offsetX; x < canvas.width; x += step) {
+    for (let x = offsetX; x < width; x += step) {
       ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, canvas.height);
+      ctx.lineTo(x + 0.5, height);
     }
-    for (let y = offsetY; y < canvas.height; y += step) {
+    for (let y = offsetY; y < height; y += step) {
       ctx.moveTo(0, y + 0.5);
-      ctx.lineTo(canvas.width, y + 0.5);
+      ctx.lineTo(width, y + 0.5);
     }
     ctx.stroke();
   }
@@ -470,10 +471,10 @@ window.addEventListener("load", () => {
     pushHistory();
     const removeIds = new Set(targets.map(p => p.id));
     const removeWires = new Set(extraWires);
-    const before = wires.length;
+    const removed = [];
     for (let i = wires.length - 1; i >= 0; i--) {
       if (removeWires.has(wires[i]) || removeIds.has(wires[i].from.part.id) || removeIds.has(wires[i].to.part.id)) {
-        wires.splice(i, 1);
+        removed.push(...wires.splice(i, 1));
       }
     }
     for (let i = placed.length - 1; i >= 0; i--) {
@@ -488,7 +489,7 @@ window.addEventListener("load", () => {
     selectedParts = [];
     pendingOutput = null;
     selectedWires = [];
-    const gone = before - wires.length;
+    const gone = netsOf(removed).length;
     status.textContent = `Deleted ${targets.length} part${targets.length === 1 ? "" : "s"} and ${gone} wire${gone === 1 ? "" : "s"}`;
     render();
   }
@@ -803,7 +804,9 @@ window.addEventListener("load", () => {
   // along an earlier wire or through a part. Hand-moved wires keep wire.path.
   const CELL = 16;
   const DIRS = [[1, 0], [0, 1], [-1, 0], [0, -1]];
-  const COST = { turn: 2, stacked: 25, cross: 2, part: 60 };
+  const COST = { turn: 2, stacked: 25, cross: 2, part: 60, squeeze: 1.5, alone: 0.25 };
+  const MARGIN = 40;  // grid cells searched beyond the two pins, so outer lanes are seen
+  const SQUEEZE = 3;  // parts this close on both sides make a gap "tight"
   const routeCache = new Map(); // wire -> { points, key, path, rough, box }
   let partState = new Map();    // part -> { key, box } at the last refresh
   let routeVersion = 0;
@@ -843,6 +846,18 @@ window.addEventListener("load", () => {
       blockedCache.set(key, hit);
     }
     return hit;
+  }
+
+  // Is there a part close on BOTH sides of a wire running this way?
+  function squeezedAt(px, py, vertical) {
+    const near = side => {
+      for (let i = 1; i <= SQUEEZE; i++) {
+        const off = side * i * CELL;
+        if (blockedAt(vertical ? px + off : px, vertical ? py : py + off)) return true;
+      }
+      return false;
+    };
+    return near(-1) && near(1);
   }
 
   // Direction a wire leaves a pin, as an index into DIRS (null = any).
@@ -950,8 +965,8 @@ window.addEventListener("load", () => {
 
   function findRoute(start, end, startDir, endDir, used, net, rough, trunk) {
     const a = stubPoint(start, startDir), b = stubPoint(end, endDir);
-    const x0 = Math.min(a.x, b.x) - 10, y0 = Math.min(a.y, b.y) - 10;
-    const cols = Math.abs(a.x - b.x) + 21, rows = Math.abs(a.y - b.y) + 21;
+    const x0 = Math.min(a.x, b.x) - MARGIN, y0 = Math.min(a.y, b.y) - MARGIN;
+    const cols = Math.abs(a.x - b.x) + 2 * MARGIN + 1, rows = Math.abs(a.y - b.y) + 2 * MARGIN + 1;
     const finish = (cells, seed) => {
       if (seed) {
         // Reuse the shared wire up to the split, then add the new branch.
@@ -969,7 +984,7 @@ window.addEventListener("load", () => {
       return simplify([start, head, ...points, tail, end]);
     };
     // A plain elbow is used while dragging; the real route follows on release.
-    if (rough || cols * rows > 200000) return finish([a, { x: a.x, y: b.y }, b]);
+    if (rough || cols * rows > 400000) return finish([a, { x: a.x, y: b.y }, b]);
 
     const blocked = (x, y) => {
       const px = (x0 + x) * CELL, py = (y0 + y) * CELL;
@@ -1024,6 +1039,10 @@ window.addEventListener("load", () => {
         if (usedByOther(used, edge, net)) g += COST.stacked;
         if (usedByOther(used, `${other}n${wx},${wy}`, net)) g += COST.cross;
         if (!(x === gx && y === gy) && blocked(x, y)) g += COST.part;
+        // Stay out of tight gaps between parts, and prefer running beside other wires.
+        else if (squeezedAt(wx * CELL, wy * CELL, d % 2 === 1)) g += COST.squeeze;
+        const sx = d % 2, sy = 1 - sx; // one cell to either side
+        if (!used.has(`${axis}n${wx - sx},${wy - sy}`) && !used.has(`${axis}n${wx + sx},${wy + sy}`)) g += COST.alone;
         const key = (y * cols + x) * 4 + d;
         if (best.has(key) && best.get(key) <= g) continue;
         best.set(key, g);
@@ -1197,7 +1216,9 @@ window.addEventListener("load", () => {
     const main = startWireDrag(press.wire, press.segmentIndex);
     if (!main) return null;
     const items = [main];
-    for (const wire of selectedWires) {
+    const net = new Set(netWith(press.wire));
+    const others = selectedWires.filter(wire => !net.has(wire));
+    for (const wire of [...press.stack, ...others]) {
       if (wire === press.wire || !wires.includes(wire)) continue;
       const points = routeWire(wire);
       let best = null;
@@ -1304,6 +1325,31 @@ window.addEventListener("load", () => {
     }
     return best;
   }
+
+  // Splits wires into connected groups: wires sharing a pin, directly or
+  // through other wires, are one wire as far as the user is concerned.
+  function netsOf(list) {
+    const parent = new Map();
+    const find = key => {
+      if (!parent.has(key)) parent.set(key, key);
+      while (parent.get(key) !== key) {
+        parent.set(key, parent.get(parent.get(key)));
+        key = parent.get(key);
+      }
+      return key;
+    };
+    const fromKey = w => `o${w.from.part.id}:${w.from.pin}`;
+    for (const w of list) parent.set(find(fromKey(w)), find(`i${w.to.part.id}:${w.to.pin}`));
+    const nets = new Map();
+    for (const w of list) {
+      const root = find(fromKey(w));
+      if (!nets.has(root)) nets.set(root, []);
+      nets.get(root).push(w);
+    }
+    return [...nets.values()];
+  }
+
+  const netWith = wire => netsOf(wires).find(net => net.includes(wire)) || [wire];
 
   // Every wire lying under the pointer along the same line as the one hit.
   function stackAt(x, y, hit) {
@@ -1592,8 +1638,6 @@ window.addEventListener("load", () => {
   const formatTime = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`
     : s >= 60 ? `${Math.floor(s / 60)} min ${Math.floor(s % 60)} s` : `${Math.ceil(s)} s`;
 
-  const formatFrame = s => s < 1 ? `${(s * 1000).toFixed(s < 0.01 ? 3 : 1)} ms` : s < 60 ? `${s.toFixed(2)} s` : formatTime(s);
-
   function updateDebug() {
     if (debugBox.hidden) return;
     const clocks = placed.filter(part => part.kind === "clock");
@@ -1610,7 +1654,7 @@ window.addEventListener("load", () => {
       `Engine       ${engine && target > 25 ? "compiled" : "normal"}`,
       `Compile      ${compileMs.toFixed(1)} ms`,
       `Parts        ${placed.length} (${placed.filter(part => part.kind === "gate").length} gates)`,
-      `Wires        ${wires.length}`,
+      `Wires        ${netsOf(wires).length}`,
       `Zoom         ${Math.round(camera.zoom * 100)}%`
     ];
     for (const part of placed) {
@@ -1618,23 +1662,7 @@ window.addEventListener("load", () => {
       const total = part.def.cols * part.def.rows, drawn = part.state.drawn || 0;
       lines.push(`Screen       ${part.def.cols} x ${part.def.rows}`,
         `Drawn        ${drawn.toLocaleString()} (${(drawn / total * 100).toFixed(2)}%)`);
-      const screen = window.ScreenStats.of(part.state);
-      const current = window.ScreenStats.current(part.state);
-      const times = screen.times, previous = times.at(-1), recent = times.slice(-10);
-      const average = list => list.reduce((sum, t) => sum + t, 0) / list.length;
-      const show = t => t === undefined || t === null ? "-" : formatFrame(t);
-      lines.push(
-        `Pixels/s     ${Math.round(screen.perSecond).toLocaleString()}`,
-        `Screen FPS   ${recent.length && average(recent) > 0 ? +(1 / average(recent)).toFixed(2) : "-"}`,
-        `Frames       ${screen.frames.toLocaleString()}`,
-        `This frame   ${show(current)} (${(current === null ? 0 : screen.writes - screen.startWrites).toLocaleString()} px)`,
-        `Last frame   ${show(previous)}${times.length ? ` (${screen.lastWrites.toLocaleString()} px)` : ""}`,
-        `Before that  ${show(times.at(-2))}`,
-        `Average      ${times.length ? formatFrame(average(times)) : "-"}`,
-        `Best / worst ${times.length ? `${formatFrame(screen.best)} / ${formatFrame(screen.worst)}` : "-"}`);
-      // With a finished frame to compare against, estimate from that.
-      if (previous !== undefined && current !== null) lines.push(`Time left    ${formatFrame(Math.max(0, previous - current))}`);
-      else if (real > 0 && drawn < total) lines.push(`Time left    ${formatTime((total - drawn) / real)}`);
+      if (real > 0 && drawn < total) lines.push(`Time left    ${formatTime((total - drawn) / real)}`);
     }
     debugBox.textContent = lines.join("\n");
   }
@@ -1645,12 +1673,6 @@ window.addEventListener("load", () => {
     const now = performance.now(), seconds = (now - stats.since) / 1000;
     stats.shown = { seconds, fps: stats.frames / seconds, edges: stats.edges, load: stats.simMs / 1000 / seconds };
     stats.edges = stats.frames = stats.simMs = 0;
-    for (const part of placed) {
-      if (!part.def?.screen || !window.ScreenStats) continue;
-      const screen = window.ScreenStats.of(part.state);
-      screen.perSecond = (screen.writes - screen.seen) / seconds;
-      screen.seen = screen.writes;
-    }
     stats.since = now;
     updateDebug();
   }, 1000);
@@ -1672,7 +1694,7 @@ window.addEventListener("load", () => {
       const single = fastEngine(clocks);
       if (single) {
         single.load();
-        const limit = 7 + Math.random() * 2;
+        const limit = cameraMoving ? 3 : 7 + Math.random() * 2;
         while (edges < due) {
           // An uneven batch size stops fast counters seeming to stand still.
           const batch = Math.min(due - edges, 200 + Math.floor(Math.random() * 200));
@@ -1696,7 +1718,6 @@ window.addEventListener("load", () => {
         fast = window.FastSim && clocks.some(clock => clock.hz > 25) ? fastEngine(clocks) : null;
         fast?.load();
       }
-      if (window.SimTicks) window.SimTicks.n++;
       clocks.forEach((clock, i) => {
         if (clock.lastToggle + half(clock) - due > 1e-6) return;
         clock.lastToggle = due;
@@ -1712,7 +1733,7 @@ window.addEventListener("load", () => {
       }
       edges++;
       // An uneven stopping point stops fast counters seeming to stand still.
-      if ((!fast || edges % 32 === 0) && performance.now() - started > 7 + Math.random() * 2) {
+      if ((!fast || edges % 32 === 0) && performance.now() - started > (cameraMoving ? 3 : 7 + Math.random() * 2)) {
         for (const clock of clocks) clock.lastToggle = Math.max(clock.lastToggle, now - half(clock));
         break;
       }
@@ -1723,20 +1744,6 @@ window.addEventListener("load", () => {
     return edges;
   }
 
-  // Real clock edges per second, averaged over about the last second.
-  const meter = { edges: 0, seconds: 0, last: 0 };
-  const targetRate = clocks => 2 * Math.max(0, ...clocks.map(clock => clock.hz));
-
-  function measureRate(clocks, edges, now) {
-    const seconds = meter.last ? Math.min(now - meter.last, 100) / 1000 : 0.01;
-    meter.last = now;
-    meter.edges = meter.edges * 0.99 + edges;
-    meter.seconds = meter.seconds * 0.99 + seconds;
-    const target = targetRate(clocks), real = meter.edges / meter.seconds;
-    // Only a fast clock can fall behind; slow ones are exactly on target.
-    window.SimTicks.rate = target > 50 && real < target * 0.9 ? real : target;
-  }
-
   let lastShown = 0, unshown = false;
   window.setInterval(() => {
     if (!playMode) return;
@@ -1745,14 +1752,10 @@ window.addEventListener("load", () => {
       if (part.def?.tick && part.def.tick(!!part.values.a, part.state, now)) unshown = true;
     }
     const clocks = placed.filter(part => part.kind === "clock");
-    if (clocks.length) {
-      if (window.SimTicks && !window.SimTicks.rate) window.SimTicks.rate = targetRate(clocks);
-      const edges = runClocks(clocks, now);
-      if (window.SimTicks) measureRate(clocks, edges, now);
-      if (edges) unshown = true;
-    }
+    if (clocks.length && runClocks(clocks, now)) unshown = true;
     // The screen is updated at most once per frame.
-    if (unshown && now - lastShown >= 15) {
+    // Not while the camera moves: redrawing would cost the frame rate.
+    if (unshown && now - lastShown >= 15 && !(cameraMoving && !placed.some(part => part.def?.tick))) {
       unshown = false;
       lastShown = now;
       evaluate();
@@ -2075,6 +2078,8 @@ window.addEventListener("load", () => {
   // Many events can arrive per screen refresh; draw only once for all of them.
   let framePending = false;
   function render() {
+    tilesStale = true;
+    if (cameraMoving) return; // drawn when the camera settles
     if (framePending) return;
     framePending = true;
     requestAnimationFrame(() => { framePending = false; drawFrame(); });
@@ -2296,6 +2301,15 @@ window.addEventListener("load", () => {
       }
       ctx.restore();
 
+      const marked = bulk ? { part: bulk.part, pin: bulk.pins[bulk.index] } : bulkFirst;
+      if (marked && placed.includes(marked.part) && marked.pin in marked.part.def.outputs) {
+        const p = getPinPoint(marked.part, marked.pin, "output");
+        ctx.save();
+        ctx.strokeStyle = "#ffd84a"; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+
       if (boxSelect) {
         const rx = Math.min(boxSelect.startX, boxSelect.curX);
         const ry = Math.min(boxSelect.startY, boxSelect.curY);
@@ -2313,6 +2327,212 @@ window.addEventListener("load", () => {
     }
     if (!playMode && (hoverPart || selectedPart)) drawHoverControls(hoverPart || selectedPart);
     ctx.restore();
+  }
+
+  // ---- image export ----
+  const EXPORT_PRESETS = [
+    ["720p", 1280, 720], ["1080p", 1920, 1080], ["1440p", 2560, 1440],
+    ["4K", 3840, 2160], ["5K", 5120, 2880], ["8K", 7680, 4320],
+    ["Square", 4096, 4096], ["Phone", 1080, 1920]
+  ];
+  const MAX_SIDE = 16384;
+  let exportSize = [1920, 1080]; // remembered between exports
+
+  // Redraws the board at the new size (not a stretched screenshot). Everything on
+  // screen is kept; a different shape shows a bit more board around it.
+  function exportImage(width, height) {
+    const output = document.createElement("canvas");
+    output.width = width;
+    output.height = height;
+    const g = output.getContext("2d");
+    if (!g) return void (status.textContent = "That size is too big for this browser");
+
+    const screen = ctx, saved = { ...camera };
+    const scale = Math.min(width / canvas.width, height / canvas.height);
+    try {
+      refreshRoutes();
+      ctx = g;
+      camera.zoom = saved.zoom * scale;
+      camera.x = saved.x * scale + (width - canvas.width * scale) / 2;
+      camera.y = saved.y * scale + (height - canvas.height * scale) / 2;
+      drawGrid(Math.max(1, scale));
+      ctx.translate(camera.x, camera.y);
+      ctx.scale(camera.zoom, camera.zoom);
+      const view = {
+        x: -camera.x / camera.zoom - 40, y: -camera.y / camera.zoom - 40,
+        w: width / camera.zoom + 80, h: height / camera.zoom + 80
+      };
+      for (const part of placed) if (part.kind === "box") drawBox(part.x, part.y, part.w, part.h);
+      drawWires(wires, view);
+      drawParts(placed.filter(part => part.kind !== "box"), view);
+    } finally {
+      ctx = screen;
+      Object.assign(camera, saved);
+      render();
+    }
+
+    output.toBlob(blob => {
+      if (!blob) return void (status.textContent = "Export failed: try a smaller size");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `circuit-${width}x${height}.png`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      status.textContent = `Exported ${width} × ${height} PNG`;
+    }, "image/png");
+  }
+
+  function askExport() {
+    closeValueBox();
+    const form = document.createElement("form");
+    form.style.cssText = "position:fixed;z-index:6;left:50%;top:70px;transform:translateX(-50%);display:flex;gap:8px;align-items:center;padding:10px 12px;border:1px solid #777;border-radius:8px;background:#111;color:#ddd;font:12px monospace;";
+    const field = "background:#000;color:#fff;border:1px solid #555;font:inherit;padding:3px";
+    const options = EXPORT_PRESETS.map(([name, w, h], i) => `<option value="${i}">${name} (${w}×${h})</option>`).join("");
+    form.innerHTML = `<select style="${field}">${options}<option value="screen">Screen size</option><option value="custom">Custom</option></select>` +
+      `<input name="w" type="number" min="16" max="${MAX_SIDE}" required style="width:72px;${field}"> × ` +
+      `<input name="h" type="number" min="16" max="${MAX_SIDE}" required style="width:72px;${field}"> <button>Export PNG</button>`;
+    const select = form.querySelector("select"), [w, h] = form.querySelectorAll("input");
+    [w.value, h.value] = exportSize;
+    const match = EXPORT_PRESETS.findIndex(p => p[1] === exportSize[0] && p[2] === exportSize[1]);
+    select.value = match < 0 ? "custom" : String(match);
+    select.addEventListener("change", () => {
+      if (select.value === "screen") [w.value, h.value] = [canvas.width, canvas.height];
+      else if (select.value !== "custom") [w.value, h.value] = EXPORT_PRESETS[select.value].slice(1);
+    });
+    form.addEventListener("input", e => { if (e.target !== select) select.value = "custom"; });
+    // Keep typing here from triggering board shortcuts.
+    form.addEventListener("keydown", e => {
+      e.stopPropagation();
+      if (e.key === "Escape") closeValueBox();
+    });
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      exportSize = [Math.round(+w.value), Math.round(+h.value)];
+      closeValueBox();
+      exportImage(...exportSize);
+    });
+    document.body.appendChild(form);
+    valueBox = form;
+    select.focus();
+  }
+
+  // ---- camera movement: blit cached tiles instead of redrawing the board ----
+  const TILE = 256, TILE_LIMIT = 320, TILE_BUCKET = 512, TILE_BUDGET = 6, SETTLE = 180;
+  const tiles = new Map();
+  const snapshot = document.createElement("canvas");
+  let snapshotView = null, tileZoom = 1, index = null, tilesStale = true;
+  let cameraMoving = false, lastMove = 0, lastZoomAt = 0, lastZoom = 1;
+
+  // Call BEFORE changing the camera.
+  function moveCamera() {
+    lastMove = performance.now();
+    if (cameraMoving) return;
+    cameraMoving = true;
+    lastZoom = camera.zoom;
+    // What is on screen now, shown wherever tiles are not ready yet.
+    snapshot.width = canvas.width;
+    snapshot.height = canvas.height;
+    snapshot.getContext("2d").drawImage(canvas, 0, 0);
+    snapshotView = { ...camera };
+    if (tilesStale) { tiles.clear(); index = null; tilesStale = false; tileZoom = camera.zoom; }
+    requestAnimationFrame(cameraFrame);
+  }
+
+  // Which parts and wire pieces are in which area of the board.
+  function buildIndex() {
+    const map = new Map();
+    const add = (box, list, item) => {
+      for (let x = Math.floor((box.x - 40) / TILE_BUCKET); x <= Math.floor((box.x + box.w + 40) / TILE_BUCKET); x++) {
+        for (let y = Math.floor((box.y - 40) / TILE_BUCKET); y <= Math.floor((box.y + box.h + 40) / TILE_BUCKET); y++) {
+          const key = `${x},${y}`;
+          if (!map.has(key)) map.set(key, { parts: [], stems: [] });
+          map.get(key)[list].push(item);
+        }
+      }
+    };
+    const boxes = [];
+    for (const part of placed) {
+      if (part.kind === "box") boxes.push(part);
+      else add(bounds(part), "parts", part);
+    }
+    for (const stem of stemsOf(wires)) add(stem.box, "stems", stem);
+    return { map, boxes };
+  }
+
+  function paintTile(tx, ty) {
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = TILE;
+    const screen = ctx, saved = { ...camera };
+    const size = TILE / tileZoom, view = { x: tx * size, y: ty * size, w: size, h: size };
+    const parts = new Set(), stems = new Set();
+    for (let x = Math.floor(view.x / TILE_BUCKET); x <= Math.floor((view.x + size) / TILE_BUCKET); x++) {
+      for (let y = Math.floor(view.y / TILE_BUCKET); y <= Math.floor((view.y + size) / TILE_BUCKET); y++) {
+        const found = index.map.get(`${x},${y}`);
+        if (!found) continue;
+        for (const part of found.parts) parts.add(part);
+        for (const stem of found.stems) stems.add(stem);
+      }
+    }
+    try {
+      ctx = tile.getContext("2d");
+      Object.assign(camera, { x: -tx * TILE, y: -ty * TILE, zoom: tileZoom });
+      drawGrid();
+      ctx.translate(camera.x, camera.y);
+      ctx.scale(tileZoom, tileZoom);
+      for (const part of index.boxes) drawBox(part.x, part.y, part.w, part.h);
+      const off = new Path2D(), on = new Path2D();
+      for (const { wire, shape } of stems) (wire.from.part.values?.[wire.from.pin] ? on : off).addPath(shape);
+      strokeWires(off, on);
+      const glow = { x: view.x - 40, y: view.y - 40, w: size + 80, h: size + 80 };
+      for (const part of parts) if (touches(bounds(part), glow)) drawPart(part);
+    } finally {
+      ctx = screen;
+      Object.assign(camera, saved);
+    }
+    return tile;
+  }
+
+  function cameraFrame() {
+    const now = performance.now();
+    if (!isPanning && now - lastMove > SETTLE) {
+      cameraMoving = false;
+      const changed = tilesStale;
+      drawFrame(); // the normal, full picture
+      tilesStale = changed;
+      return;
+    }
+    requestAnimationFrame(cameraFrame);
+    if (camera.zoom !== lastZoom) { lastZoom = camera.zoom; lastZoomAt = now; }
+    // While the wheel is turning, stretch what we have; sharpen once it pauses.
+    const zooming = now - lastZoomAt < 100;
+    if (!zooming && tileZoom !== camera.zoom) { tiles.clear(); tileZoom = camera.zoom; }
+
+    ctx.fillStyle = "#090909";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const k = camera.zoom / snapshotView.zoom;
+    ctx.drawImage(snapshot, camera.x - snapshotView.x * k, camera.y - snapshotView.y * k,
+      snapshot.width * k, snapshot.height * k);
+
+    const step = TILE * camera.zoom / tileZoom;
+    const missing = [];
+    for (let tx = Math.floor(-camera.x / step); tx * step + camera.x < canvas.width; tx++) {
+      for (let ty = Math.floor(-camera.y / step); ty * step + camera.y < canvas.height; ty++) {
+        const key = `${tx},${ty}`, tile = tiles.get(key);
+        if (tile) ctx.drawImage(tile, camera.x + tx * step, camera.y + ty * step, step, step);
+        else missing.push([tx, ty, key]);
+      }
+    }
+    if (zooming || !missing.length) return;
+    // Paint a few new tiles each frame, so movement never waits for all of them.
+    index ||= buildIndex();
+    const started = performance.now();
+    for (const [tx, ty, key] of missing) {
+      const tile = paintTile(tx, ty);
+      tiles.set(key, tile);
+      ctx.drawImage(tile, camera.x + tx * step, camera.y + ty * step, step, step);
+      if (performance.now() - started > TILE_BUDGET) break;
+    }
+    while (tiles.size > TILE_LIMIT) tiles.delete(tiles.keys().next().value);
   }
 
   // Small in-page number box (window.prompt is unavailable in some app shells).
@@ -2435,6 +2655,62 @@ window.addEventListener("load", () => {
     }
     status.textContent = `${part.name}: ${cols} x ${rows} pixels`;
     render();
+  }
+
+  // ---- bulk wiring: Alt+click the first and last output, then click inputs ----
+  let bulkFirst = null; // first output picked
+  let bulk = null; // { part, pins, index, per, done }
+
+  function endBulk(message) {
+    bulkFirst = bulk = null;
+    if (message) status.textContent = message;
+    render();
+  }
+
+  function bulkStatus() {
+    status.textContent = `${bulk.pins[bulk.index].toUpperCase()}: click input ${bulk.done + 1} of ${bulk.per} (Esc stops)`;
+  }
+
+  function pickBulk(hit) {
+    if (!bulkFirst || bulkFirst.part !== hit.part) {
+      bulkFirst = hit; bulk = null;
+      status.textContent = "Alt+click the last output";
+      return render();
+    }
+    const all = Object.keys(hit.part.def.outputs);
+    const a = all.indexOf(bulkFirst.pin), b = all.indexOf(hit.pin);
+    const pins = all.slice(Math.min(a, b), Math.max(a, b) + 1);
+    if (b < a) pins.reverse();
+    const part = hit.part;
+    askNumber("Inputs per output", 1, 1, 256, per => {
+      if (!placed.includes(part) || !pins.every(pin => pin in part.def.outputs)) return endBulk("Cancelled");
+      bulk = { part, pins, index: 0, per: Math.round(per), done: 0 };
+      bulkFirst = null;
+      bulkStatus();
+      render();
+    });
+    render();
+  }
+
+  function bulkClick(hit) {
+    const pin = bulk.pins[bulk.index];
+    if (!placed.includes(bulk.part) || !(pin in bulk.part.def.outputs)) return endBulk("Cancelled");
+    if (hit?.kind !== "input" || hit.part === bulk.part) return bulkStatus();
+    const from = findOutput(bulk.part, pin);
+    if (linked(from, hit)) { status.textContent = "Already connected"; return; }
+    pushHistory();
+    wires.push({ from, to: hit, path: null });
+    if (++bulk.done === bulk.per) {
+      bulk.done = 0;
+      if (++bulk.index === bulk.pins.length) return endBulk("All outputs connected");
+    }
+    bulkStatus();
+    render();
+  }
+
+  // An output pin as findPartPoint would return it.
+  function findOutput(part, pin) {
+    return { part, pin, kind: "output", ...getPinPoint(part, pin, "output") };
   }
 
   function editValue(part) {
@@ -2690,6 +2966,13 @@ window.addEventListener("load", () => {
       render();
       return;
     }
+    if (!playMode) {
+      const hit = findPartPoint(x, y);
+      // preventDefault keeps focus in the number box that may open.
+      if (e.altKey && hit?.kind === "output") { e.preventDefault(); pendingOutput = null; pickBulk(hit); return; }
+      if (bulk) { bulkClick(hit); return; }
+      bulkFirst = null;
+    }
     let activeControlPart = hoverPart || (!playMode ? selectedPart : null);
     if (activeControlPart && isNote(activeControlPart)) activeControlPart = null;
     if (playMode) {
@@ -2774,11 +3057,14 @@ window.addEventListener("load", () => {
       if (wireSegment) {
         lastWireClick = { wire: wireSegment.wire, x, y };
         const stack = stackAt(x, y, wireSegment);
-        const keep = previousWires.includes(wireSegment.wire);
-        selectedWires = keep || e.shiftKey ? [...new Set([...previousWires, ...stack])] : stack;
+        // Alt picks out just the branch under the pointer.
+        const whole = e.altKey ? stack : netWith(wireSegment.wire);
+        const keep = !e.altKey && previousWires.includes(wireSegment.wire);
+        selectedWires = keep || e.shiftKey ? [...new Set([...previousWires, ...whole])] : whole;
         selectedPart = null; selectedParts = []; hoverPart = null; pendingOutput = null;
-        wirePress = { ...wireSegment, x, y, stack };
-        status.textContent = `${selectedWires.length === 1 ? "Wire" : `${selectedWires.length} wires`} selected - drag to move, Delete to remove`;
+        wirePress = { ...wireSegment, x, y, stack, whole };
+        const picked = netsOf(selectedWires).length;
+        status.textContent = `${picked === 1 ? "Wire" : `${picked} wires`} selected - drag to move, Delete to remove`;
         render();
         return;
       }
@@ -2823,9 +3109,9 @@ window.addEventListener("load", () => {
 
   canvas.addEventListener("mousemove", e => {
     if (isPanning) {
+      moveCamera();
       camera.x = panStartCam[0] + (e.clientX - panStartScreen[0]);
       camera.y = panStartCam[1] + (e.clientY - panStartScreen[1]);
-      render();
       return;
     }
 
@@ -2918,11 +3204,11 @@ window.addEventListener("load", () => {
 
     const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
     const nextZoom = Math.min(3, Math.max(0.05, camera.zoom * factor));
+    moveCamera();
     camera.x = sx - wx * nextZoom;
     camera.y = sy - wy * nextZoom;
     camera.zoom = nextZoom;
     status.textContent = `Zoom: ${Math.round(camera.zoom * 100)}%`;
-    render();
   }, { passive: false });
 
   window.addEventListener("mouseup", e => {
@@ -2934,15 +3220,15 @@ window.addEventListener("load", () => {
       boxSelect = null;
       const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
       status.textContent = selectedParts.length || selectedWires.length
-        ? `Selected ${count(selectedParts.length, "part")} and ${count(selectedWires.length, "wire")}` : "Ready";
+        ? `Selected ${count(selectedParts.length, "part")} and ${count(netsOf(selectedWires).length, "wire")}` : "Ready";
       render();
     }
     const dropped = held && dragMoved;
     // Dropped back where it started: nothing to undo.
     if (dropped && held.x === dragStarts.get(held.id)?.[0] && held.y === dragStarts.get(held.id)?.[1]) dragMoved = false;
     if (held && dragMoved && dragHistorySnapshot) history.push(dragHistorySnapshot);
-    if (wirePress && !e.shiftKey && selectedWires.length > wirePress.stack.length) {
-      selectedWires = wirePress.stack;
+    if (wirePress && !e.shiftKey && selectedWires.length > wirePress.whole.length) {
+      selectedWires = wirePress.whole;
       render();
     }
     wirePress = null;
@@ -2970,7 +3256,7 @@ window.addEventListener("load", () => {
     if (!part) {
       const segment = findWireSegment(x, y);
       if (segment && selectedWires.includes(segment.wire)) deleteParts(selectedParts, selectedWires);
-      else if (segment) deleteParts([], stackAt(x, y, segment));
+      else if (segment) deleteParts([], e.altKey ? stackAt(x, y, segment) : netWith(segment.wire));
       return;
     }
     const targets = selectedParts.includes(part) && selectedParts.length > 1 ? selectedParts : [part];
@@ -2997,6 +3283,7 @@ window.addEventListener("load", () => {
       const loaded = await window.SaveLoad.decode(file);
       closeValueBox();
       endTool();
+      bulkFirst = bulk = null;
       pushHistory(); // Ctrl+Z brings the old board back
       restoreBoard(loaded.board);
       Object.assign(camera, loaded.camera);
@@ -3032,6 +3319,7 @@ window.addEventListener("load", () => {
 
   addTopButton("SAVE", "Download the circuit (Ctrl+S)", 288, saveBoard);
   addTopButton("LOAD", "Open a saved circuit (Ctrl+O)", 196, () => fileInput.click());
+  addTopButton("EXPORT", "Save the current view as a PNG", 380, askExport);
 
   window.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && ["s", "o"].includes(e.key.toLowerCase())) {
@@ -3053,6 +3341,15 @@ window.addEventListener("load", () => {
       return;
     }
     if (!playMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+      if (selectedWires.length && !selectedParts.length) {
+        clipboard = { parts: [], wires: [], wireOnly: selectedWires.map(w => ({
+          from: getPinPoint(w.from.part, w.from.pin, "output"),
+          to: getPinPoint(w.to.part, w.to.pin, "input"),
+          path: toPath(routeWire(w))
+        })) };
+        status.textContent = `Copied ${selectedWires.length} wire(s)`;
+        e.preventDefault(); return;
+      }
       const targets = selectedParts.length ? selectedParts : (hoverPart || selectedPart ? [hoverPart || selectedPart] : []);
       if (targets.length) {
         const selectedIds = new Set(targets.map(part => part.id));
@@ -3072,6 +3369,54 @@ window.addEventListener("load", () => {
       e.preventDefault(); return;
     }
     if (!playMode && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+      if (clipboard?.wireOnly) {
+        const refs = clipboard.wireOnly, first = refs[0].from;
+        const key = p => `${Math.round(p.x)},${Math.round(p.y)}`;
+        const outs = new Map(), ins = new Map();
+        for (const part of placed) {
+          const add = (map, pin, kind) => {
+            const p = getPinPoint(part, pin, kind);
+            map.set(key(p), { part, pin, kind, x: p.x, y: p.y });
+          };
+          if (part.kind === "gate") {
+            for (const pin in part.def.outputs) add(outs, pin, "output");
+            for (const pin in part.def.inputs) add(ins, pin, "input");
+          } else if (part.kind === "button" || part.kind === "clock") add(outs, "q", "output");
+          else if (part.kind === "light" || part.kind === "longlight") add(ins, "a", "input");
+        }
+        const left = Math.min(...refs.map(r => r.from.x)), top = Math.min(...refs.map(r => r.from.y));
+        let best = null;
+        for (const out of outs.values()) {
+          const dx = out.x - first.x, dy = out.y - first.y;
+          const move = p => ({ x: p.x + dx, y: p.y + dy });
+          const found = [];
+          for (const r of refs) {
+            const from = outs.get(key(move(r.from))), to = ins.get(key(move(r.to)));
+            if (!from || !to) break;
+            found.push({ from, to, ref: r });
+          }
+          if (found.length < refs.length || found.every(f => linked(f.from, f.to))) continue;
+          const score = hoverPoint
+            ? Math.hypot(left + dx - hoverPoint[0], top + dy - hoverPoint[1])
+            : Math.hypot(dx, dy);
+          if (!best || score < best.score) best = { score, found, move };
+        }
+        if (best) {
+          pushHistory();
+          selectedWires = [];
+          for (const { from, to, ref } of best.found) {
+            if (linked(from, to)) continue;
+            const wire = { from, to, path: {
+              points: ref.path.points.map(best.move),
+              start: best.move(ref.path.start),
+              end: best.move(ref.path.end)
+            } };
+            wires.push(wire); selectedWires.push(wire);
+          }
+          status.textContent = `Pasted ${selectedWires.length} wire(s)`; render();
+        } else status.textContent = "No matching gates for these wires";
+        e.preventDefault(); return;
+      }
       if (clipboard) {
         const copies = clipboard.parts.map(part => clonePart(part));
         const boxes = copies.map(bounds);
@@ -3127,6 +3472,10 @@ window.addEventListener("load", () => {
         status.textContent = "Undo"; render();
       } else status.textContent = "Nothing to undo";
       e.preventDefault(); return;
+    }
+    if ((bulk || bulkFirst) && (e.key === "Escape" || e.ctrlKey || e.metaKey)) {
+      if (e.key === "Escape") return endBulk("Bulk wiring stopped");
+      if (e.key.toLowerCase() === "z") endBulk("Bulk wiring stopped"); // then undo as usual
     }
     if (e.key === "Escape" && (tool || replacing)) {
       replacing = null;
@@ -3187,12 +3536,8 @@ window.addEventListener("load", () => {
     closeValueBox();
     endTool();
     replacing = null;
+    bulkFirst = bulk = null;
     playMode = !playMode;
-    if (playMode) { // fresh frame stats for each run
-      Object.assign(meter, { edges: 0, seconds: 0, last: 0 });
-      if (window.SimTicks) window.SimTicks.rate = 0;
-      for (const part of placed) if (part.def?.screen) window.ScreenStats?.reset(part.state);
-    }
     selectedWires = []; wirePress = null;
     held = null; pendingOutput = null; hoverPart = null; selectedPart = null; boxSelect = null;
     playButton.classList.toggle("playing", playMode);
@@ -3281,7 +3626,7 @@ window.addEventListener("load", () => {
       "button:null": "Manual toggle switch. Click it in PLAY mode to send ON/OFF.",
       "light:null": "Output indicator. Glows yellow when its input is ON.",
       "clock:null": "Oscillator that alternates ON/OFF at its Hz rate in PLAY mode. Double-click or press E to type the rate.",
-      "gate:RGB DISPLAY": "Pixel screen. X and Y pick the pixel, a 24-bit RGB code picks the colour, DRAW paints it, CLR wipes, FINISH marks the end of a frame (for F3 stats). Double-click or press E to set the size.",
+      "gate:RGB DISPLAY": "Pixel screen. X and Y pick the pixel, a 24-bit RGB code picks the colour, DRAW paints it, CLR wipes. Double-click or press E to set the size.",
       "gate:DECODER": "Turns on the one output matching the binary input. Double-click or press E to set bits (1-10).",
       "gate:ENCODER": "Outputs the number of the highest active input in binary. Double-click or press E to set bits (1-10).",
       "gate:AND": "Outputs ON only when all inputs are ON.",
