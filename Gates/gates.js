@@ -375,6 +375,10 @@ window.addEventListener("load", () => {
         state: { ...part.state }, values: { ...part.values },
         invert: part.invert, key: part.key, rotation: part.rotation || 0, flip: !!part.flip, x: part.x, y: part.y
       });
+      if (part.kind === "gate" && part.def.screen) {
+        const screen = placed.at(-1);
+        screen.def = window.makeScreenDef(screen.state.cols || screen.def.cols, screen.state.rows || screen.def.rows);
+      }
       if (part.kind === "clock") placed.push({
         id: part.id, kind: "clock", on: !!part.on, hz: part.hz,
         rotation: part.rotation || 0, flip: !!part.flip, lastToggle: part.lastToggle,
@@ -1534,30 +1538,227 @@ window.addEventListener("load", () => {
     linkTiles();
   }
 
+  // Simulates every clock edge that is due, several per tick for fast clocks.
+  // If the computer can't keep up, the clock runs slower; no edge is skipped.
+  // Fast clocks use the compiled engine (fastsim.js); it is rebuilt only when
+  // the circuit changes.
+  let engine = null, engineKey = "", compileMs = 0;
+  const numbers = new WeakMap(); // part or def -> number, for the circuit key
+  let lastNumber = 0;
+  const numberOf = thing => {
+    if (!numbers.has(thing)) numbers.set(thing, ++lastNumber);
+    return numbers.get(thing);
+  };
+
+  function fastEngine(clocks) {
+    let key = "";
+    for (const part of placed) key += `${numberOf(part)}.${part.def ? numberOf(part.def) : part.kind}${part.invert ? "i" : ""};`;
+    for (const [id, pins] of inputWires) {
+      for (const [pin, list] of pins) key += `${id}${pin}<${list.map(w => numberOf(w.from.part) + w.from.pin)};`;
+    }
+    if (key !== engineKey) {
+      engineKey = key;
+      const started = performance.now();
+      try {
+        engine = window.FastSim.compile({
+          groups: combOrder,
+          sequential: placed.filter(part => part.kind === "gate" && isSequentialGate(part)),
+          clocks,
+          sources: (part, pin) => (inputWires.get(part.id)?.get(pin) || []).map(w => w.from)
+        });
+      } catch (error) { // fall back to the normal simulator
+        console.error(error);
+        engine = null;
+      }
+      compileMs = performance.now() - started;
+    }
+    return engine;
+  }
+
+  const stats = { edges: 0, simMs: 0, frames: 0, since: performance.now(), shown: null };
+  const debugBox = document.createElement("pre");
+  debugBox.hidden = true;
+  debugBox.style.cssText = "position:fixed;z-index:6;right:12px;top:60px;margin:0;padding:10px 12px;border:1px solid #444;border-radius:8px;background:rgba(10,10,10,.9);color:#9fe6a8;font:12px/1.5 monospace;pointer-events:none;";
+  document.body.appendChild(debugBox);
+
+  window.addEventListener("keydown", e => {
+    if (e.key !== "F3") return;
+    e.preventDefault(); // the browser would open its search box
+    debugBox.hidden = !debugBox.hidden;
+    updateDebug();
+  });
+
+  const formatHz = hz => hz >= 1e6 ? `${+(hz / 1e6).toFixed(3)} MHz` : hz >= 1000 ? `${(hz / 1000).toFixed(2)} kHz` : `${Math.round(hz * 10) / 10} Hz`;
+  const formatTime = s => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`
+    : s >= 60 ? `${Math.floor(s / 60)} min ${Math.floor(s % 60)} s` : `${Math.ceil(s)} s`;
+
+  const formatFrame = s => s < 1 ? `${(s * 1000).toFixed(s < 0.01 ? 3 : 1)} ms` : s < 60 ? `${s.toFixed(2)} s` : formatTime(s);
+
+  function updateDebug() {
+    if (debugBox.hidden) return;
+    const clocks = placed.filter(part => part.kind === "clock");
+    const last = stats.shown || { seconds: 1, fps: 0, edges: 0, load: 0 };
+    const target = Math.max(0, ...clocks.map(clock => clock.hz));
+    const real = playMode ? Math.min(target, last.edges / last.seconds / 2) : 0;
+    const lines = [
+      `FPS          ${Math.round(last.fps)}`,
+      `Mode         ${playMode ? "play" : "edit"}`,
+      `Clock target ${target ? formatHz(target) : "-"}`,
+      `Clock real   ${playMode && target ? formatHz(real) : "-"}`,
+      `Edges/sec    ${Math.round(last.edges / last.seconds).toLocaleString()}`,
+      `Sim load     ${Math.round(last.load * 100)}%`,
+      `Engine       ${engine && target > 25 ? "compiled" : "normal"}`,
+      `Compile      ${compileMs.toFixed(1)} ms`,
+      `Parts        ${placed.length} (${placed.filter(part => part.kind === "gate").length} gates)`,
+      `Wires        ${wires.length}`,
+      `Zoom         ${Math.round(camera.zoom * 100)}%`
+    ];
+    for (const part of placed) {
+      if (!part.def?.screen) continue;
+      const total = part.def.cols * part.def.rows, drawn = part.state.drawn || 0;
+      lines.push(`Screen       ${part.def.cols} x ${part.def.rows}`,
+        `Drawn        ${drawn.toLocaleString()} (${(drawn / total * 100).toFixed(2)}%)`);
+      const screen = window.ScreenStats.of(part.state);
+      const current = window.ScreenStats.current(part.state);
+      const times = screen.times, previous = times.at(-1), recent = times.slice(-10);
+      const average = list => list.reduce((sum, t) => sum + t, 0) / list.length;
+      const show = t => t === undefined || t === null ? "-" : formatFrame(t);
+      lines.push(
+        `Pixels/s     ${Math.round(screen.perSecond).toLocaleString()}`,
+        `Screen FPS   ${recent.length && average(recent) > 0 ? +(1 / average(recent)).toFixed(2) : "-"}`,
+        `Frames       ${screen.frames.toLocaleString()}`,
+        `This frame   ${show(current)} (${(current === null ? 0 : screen.writes - screen.startWrites).toLocaleString()} px)`,
+        `Last frame   ${show(previous)}${times.length ? ` (${screen.lastWrites.toLocaleString()} px)` : ""}`,
+        `Before that  ${show(times.at(-2))}`,
+        `Average      ${times.length ? formatFrame(average(times)) : "-"}`,
+        `Best / worst ${times.length ? `${formatFrame(screen.best)} / ${formatFrame(screen.worst)}` : "-"}`);
+      // With a finished frame to compare against, estimate from that.
+      if (previous !== undefined && current !== null) lines.push(`Time left    ${formatFrame(Math.max(0, previous - current))}`);
+      else if (real > 0 && drawn < total) lines.push(`Time left    ${formatTime((total - drawn) / real)}`);
+    }
+    debugBox.textContent = lines.join("\n");
+  }
+
+  const countFrame = () => { stats.frames++; requestAnimationFrame(countFrame); };
+  requestAnimationFrame(countFrame);
+  window.setInterval(() => {
+    const now = performance.now(), seconds = (now - stats.since) / 1000;
+    stats.shown = { seconds, fps: stats.frames / seconds, edges: stats.edges, load: stats.simMs / 1000 / seconds };
+    stats.edges = stats.frames = stats.simMs = 0;
+    for (const part of placed) {
+      if (!part.def?.screen || !window.ScreenStats) continue;
+      const screen = window.ScreenStats.of(part.state);
+      screen.perSecond = (screen.writes - screen.seen) / seconds;
+      screen.seen = screen.writes;
+    }
+    stats.since = now;
+    updateDebug();
+  }, 1000);
+
+  function runClocks(clocks, now) {
+    const half = clock => 500 / Math.max(0.1, clock.hz);
+    for (const clock of clocks) {
+      // Don't try to catch up after a pause.
+      if (now - clock.lastToggle > half(clock) + 100) clock.lastToggle = now - half(clock);
+    }
+    const started = performance.now();
+    let edges = 0, fast = null;
+    // One fast clock: hand the engine thousands of edges at a time.
+    if (clocks.length === 1 && clocks[0].hz > 25 && window.FastSim) {
+      const clock = clocks[0], step = half(clock);
+      const due = Math.floor((now - clock.lastToggle) / step);
+      if (due < 1) return 0;
+      indexWires();
+      const single = fastEngine(clocks);
+      if (single) {
+        single.load();
+        const limit = 7 + Math.random() * 2;
+        while (edges < due) {
+          // An uneven batch size stops fast counters seeming to stand still.
+          const batch = Math.min(due - edges, 200 + Math.floor(Math.random() * 200));
+          single.run(batch);
+          edges += batch;
+          if (performance.now() - started > limit) break;
+        }
+        single.store();
+        clock.lastToggle = edges < due ? now : clock.lastToggle + edges * step;
+        stats.edges += edges;
+        stats.simMs += performance.now() - started;
+        return edges;
+      }
+    }
+    for (;;) {
+      let due = Infinity;
+      for (const clock of clocks) due = Math.min(due, clock.lastToggle + half(clock));
+      if (due > now) break;
+      if (!edges) {
+        indexWires();
+        fast = window.FastSim && clocks.some(clock => clock.hz > 25) ? fastEngine(clocks) : null;
+        fast?.load();
+      }
+      if (window.SimTicks) window.SimTicks.n++;
+      clocks.forEach((clock, i) => {
+        if (clock.lastToggle + half(clock) - due > 1e-6) return;
+        clock.lastToggle = due;
+        if (fast) return fast.toggle(i);
+        clock.on = !clock.on;
+        clock.values = { q: clock.on };
+      });
+      if (fast) fast.settle();
+      else for (let pass = 0; pass < placed.length + 2; pass++) {
+        settleCombinational();
+        applyOverrides();
+        if (!stepSequentialGates()) break;
+      }
+      edges++;
+      // An uneven stopping point stops fast counters seeming to stand still.
+      if ((!fast || edges % 32 === 0) && performance.now() - started > 7 + Math.random() * 2) {
+        for (const clock of clocks) clock.lastToggle = Math.max(clock.lastToggle, now - half(clock));
+        break;
+      }
+    }
+    fast?.store();
+    stats.edges += edges;
+    stats.simMs += performance.now() - started;
+    return edges;
+  }
+
+  // Real clock edges per second, averaged over about the last second.
+  const meter = { edges: 0, seconds: 0, last: 0 };
+  const targetRate = clocks => 2 * Math.max(0, ...clocks.map(clock => clock.hz));
+
+  function measureRate(clocks, edges, now) {
+    const seconds = meter.last ? Math.min(now - meter.last, 100) / 1000 : 0.01;
+    meter.last = now;
+    meter.edges = meter.edges * 0.99 + edges;
+    meter.seconds = meter.seconds * 0.99 + seconds;
+    const target = targetRate(clocks), real = meter.edges / meter.seconds;
+    // Only a fast clock can fall behind; slow ones are exactly on target.
+    window.SimTicks.rate = target > 50 && real < target * 0.9 ? real : target;
+  }
+
+  let lastShown = 0, unshown = false;
   window.setInterval(() => {
     if (!playMode) return;
     const now = performance.now();
-    let toggled = false;
     for (const part of placed) {
-      if (part.def?.tick) {
-        if (part.def.tick(!!part.values.a, part.state, now)) toggled = true;
-        continue;
-      }
-      if (part.kind !== "clock") continue;
-      const period = 1000 / Math.max(0.1, part.hz);
-      if (now - part.lastToggle >= period / 2) {
-        part.on = !part.on;
-        part.lastToggle = now;
-        toggled = true;
-      }
+      if (part.def?.tick && part.def.tick(!!part.values.a, part.state, now)) unshown = true;
     }
-    if (toggled) {
-      evaluate();
-      stepSequentialGates();
+    const clocks = placed.filter(part => part.kind === "clock");
+    if (clocks.length) {
+      if (window.SimTicks && !window.SimTicks.rate) window.SimTicks.rate = targetRate(clocks);
+      const edges = runClocks(clocks, now);
+      if (window.SimTicks) measureRate(clocks, edges, now);
+      if (edges) unshown = true;
+    }
+    // The screen is updated at most once per frame.
+    if (unshown && now - lastShown >= 15) {
+      unshown = false;
+      lastShown = now;
       evaluate();
       render();
     }
-  }, 20);
+  }, 10);
 
   function roundedPath(points, path) {
     if (points.length < 2) return;
@@ -1728,6 +1929,10 @@ window.addEventListener("load", () => {
   const PAD = 24;
 
   function drawCachedGate(part) {
+    if (part.def.live) {
+      drawGate(ctx, part, part.x, part.y, SIZE);
+      return;
+    }
     if (camera.zoom !== spriteZoom || spriteCount > 600) {
       sprites.clear();
       spriteCount = 0;
@@ -1816,7 +2021,7 @@ window.addEventListener("load", () => {
     ctx.fillStyle = part.on ? "#62b7ff" : "#35566f";
     ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = "#b8dfff"; ctx.font = "9px monospace"; ctx.textAlign = "center";
-    ctx.fillText(`${part.hz} Hz`, part.x, part.y + 32);
+    ctx.fillText(formatHz(part.hz), part.x, part.y + 32);
   }
 
   function drawHoverControls(part) {
@@ -2148,6 +2353,39 @@ window.addEventListener("load", () => {
     input.select();
   }
 
+  // Number box with a Hz / kHz / MHz list.
+  function askClock(current, apply) {
+    closeValueBox();
+    const form = document.createElement("form");
+    form.style.cssText = "position:fixed;z-index:6;left:50%;top:70px;transform:translateX(-50%);padding:10px 12px;border:1px solid #777;border-radius:8px;background:#111;color:#ddd;font:12px monospace;";
+    form.noValidate = true;
+    const field = "background:#000;color:#fff;border:1px solid #555;font:inherit;padding:3px";
+    form.innerHTML = `<label>Clock speed <input inputmode="decimal" style="width:72px;${field}"></label> <select style="${field}"><option value="1">Hz</option><option value="1000">kHz</option><option value="1000000">MHz</option></select> <button>OK</button>`;
+    const input = form.querySelector("input"), unit = form.querySelector("select");
+    const scale = current >= 1e6 ? 1e6 : current >= 1000 ? 1000 : 1;
+    unit.value = String(scale);
+    input.value = +(current / scale).toFixed(4);
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      const hz = Number(input.value) * Number(unit.value);
+      if (input.value.trim() === "" || !Number.isFinite(hz) || hz < 0.1 || hz > 1e6) {
+        status.textContent = "Enter a speed from 0.1 Hz to 1 MHz";
+        input.select();
+        return;
+      }
+      closeValueBox();
+      apply(hz);
+    });
+    form.addEventListener("keydown", e => {
+      e.stopPropagation();
+      if (e.key === "Escape") closeValueBox();
+    });
+    document.body.appendChild(form);
+    valueBox = form;
+    input.focus();
+    input.select();
+  }
+
   function askText(current, apply) {
     closeValueBox();
     const form = document.createElement("form");
@@ -2186,7 +2424,26 @@ window.addEventListener("load", () => {
     render();
   }
 
+  function setScreen(part, cols, rows) {
+    if (!placed.includes(part) || (cols === part.def.cols && rows === part.def.rows)) return;
+    pushHistory();
+    part.def = window.makeScreenDef(cols, rows);
+    part.state = { cols, rows };
+    part.values = {};
+    for (let i = wires.length - 1; i >= 0; i--) {
+      if (wires[i].to.part === part && !(wires[i].to.pin in part.def.inputs)) wires.splice(i, 1);
+    }
+    status.textContent = `${part.name}: ${cols} x ${rows} pixels`;
+    render();
+  }
+
   function editValue(part) {
+    if (part.def?.screen) {
+      askNumber("Width in pixels", part.def.cols, 1, 4096, cols => {
+        askNumber("Height in pixels", part.def.rows, 1, 4096, rows => setScreen(part, Math.round(cols), Math.round(rows)));
+      });
+      return;
+    }
     if (part.kind === "text") {
       askText(part.text, text => {
         if (!placed.includes(part)) return;
@@ -2196,12 +2453,12 @@ window.addEventListener("load", () => {
       return;
     }
     if (part.kind === "clock") {
-      askNumber("Clock Hz", part.hz, 0.1, 20, hz => {
+      askClock(part.hz, hz => {
         if (!placed.includes(part)) return;
         pushHistory();
         part.hz = hz;
         part.lastToggle = performance.now();
-        status.textContent = `Clock: ${hz} Hz`;
+        status.textContent = `Clock: ${formatHz(hz)}`;
         render();
       });
     } else if (part.def?.delay) {
@@ -2235,9 +2492,11 @@ window.addEventListener("load", () => {
 
   function adjustClock(part, amount) {
     if (part.kind !== "clock") return;
-    part.hz = Math.round(Math.min(20, Math.max(0.1, part.hz + amount)) * 10) / 10;
+    // The buttons move in bigger steps as the clock gets faster.
+    const scale = 10 ** Math.max(-1, Math.floor(Math.log10(amount < 0 ? part.hz * 0.999 : part.hz)) - 1);
+    part.hz = Math.round(Math.min(1000000, Math.max(0.1, part.hz + Math.sign(amount) * scale)) * 10) / 10;
     part.lastToggle = performance.now();
-    status.textContent = `Clock: ${part.hz} Hz`;
+    status.textContent = `Clock: ${formatHz(part.hz)}`;
     render();
   }
 
@@ -2393,7 +2652,7 @@ window.addEventListener("load", () => {
     hoverPart = null;
     status.textContent = "Part selected";
     render();
-    if (part.def?.coder) editValue(part);
+    if (part.def?.coder || part.def?.screen) editValue(part);
     return part;
   }
 
@@ -2929,6 +3188,11 @@ window.addEventListener("load", () => {
     endTool();
     replacing = null;
     playMode = !playMode;
+    if (playMode) { // fresh frame stats for each run
+      Object.assign(meter, { edges: 0, seconds: 0, last: 0 });
+      if (window.SimTicks) window.SimTicks.rate = 0;
+      for (const part of placed) if (part.def?.screen) window.ScreenStats?.reset(part.state);
+    }
     selectedWires = []; wirePress = null;
     held = null; pendingOutput = null; hoverPart = null; selectedPart = null; boxSelect = null;
     playButton.classList.toggle("playing", playMode);
@@ -2974,6 +3238,8 @@ window.addEventListener("load", () => {
       "delay.js",
       "led.js",
       "link.js",
+      "rgb-display.js",
+      "fastsim.js",
       "save-load.js"
     ];
 
@@ -3015,6 +3281,7 @@ window.addEventListener("load", () => {
       "button:null": "Manual toggle switch. Click it in PLAY mode to send ON/OFF.",
       "light:null": "Output indicator. Glows yellow when its input is ON.",
       "clock:null": "Oscillator that alternates ON/OFF at its Hz rate in PLAY mode. Double-click or press E to type the rate.",
+      "gate:RGB DISPLAY": "Pixel screen. X and Y pick the pixel, a 24-bit RGB code picks the colour, DRAW paints it, CLR wipes, FINISH marks the end of a frame (for F3 stats). Double-click or press E to set the size.",
       "gate:DECODER": "Turns on the one output matching the binary input. Double-click or press E to set bits (1-10).",
       "gate:ENCODER": "Outputs the number of the highest active input in binary. Double-click or press E to set bits (1-10).",
       "gate:AND": "Outputs ON only when all inputs are ON.",
@@ -3129,6 +3396,7 @@ window.addEventListener("load", () => {
       addRow(getItem("GREEN LED", "gate", "LED GREEN"), getItem("BLUE LED", "gate", "LED BLUE"));
     }
     if (Gates["LINK SEND"]) addRow(getItem("SEND", "gate", "LINK SEND"), getItem("RECEIVE", "gate", "LINK RECEIVE"));
+    if (Gates["RGB DISPLAY"]) addRow(getItem("RGB SCREEN", "gate", "RGB DISPLAY"), null);
     if (Gates.DECODER) addRow(getItem("DEC", "gate", "DECODER"), getItem("ENC", "gate", "ENCODER"));
     if (Gates["KEY BUTTON"]) {
       addRow(

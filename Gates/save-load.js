@@ -62,6 +62,11 @@
         check(Object.hasOwn(Gates, extra.g), `missing gate "${extra.g}"`);
         if (coder) check(Number.isInteger(extra.b) && extra.b >= 1 && extra.b <= 10, "bad bit count");
         part.def = coder ? window.makeCoderDef(extra.g, extra.b) : Gates[extra.g];
+        if (part.def.screen) { // the screen's size decides which pins it has
+          const { cols = part.def.cols, rows = part.def.rows } = extra.s || {};
+          check([cols, rows].every(n => Number.isInteger(n) && n >= 1 && n <= 4096), "bad screen size");
+          part.def = window.makeScreenDef(cols, rows);
+        }
         part.name = extra.a ? part.def.variantName : extra.g;
         part.invert = !!extra.i;
         part.key = extra.k;
@@ -71,7 +76,7 @@
         part.on = !!extra.on;
         part.values = { q: part.on };
         if (kind === "clock") {
-          part.hz = Math.min(20, Math.max(0.1, num(extra.hz)));
+          part.hz = Math.min(1000000, Math.max(0.1, num(extra.hz)));
           part.lastToggle = performance.now();
         }
       } else if (kind === "box") {
